@@ -8709,12 +8709,16 @@ impl App {
                 // 状态都在 `self.update` 上；这里只做「改状态 + 丢后台任务」，
                 // 真正的网络、解包、提权在 `jobs` 和 `update` 里。
                 settings::Msg::UpdateUrlDraft(value) => self.update.url_draft = value,
+                settings::Msg::UpdateMirrorDraft(value) => self.update.mirror_draft = value,
                 settings::Msg::SaveUpdateConfig => {
                     let draft = self.update.url_draft.trim().to_string();
                     if !draft.is_empty() {
                         self.update.config.manifest_url = draft;
                     }
                     self.update.url_draft.clear();
+                    // 镜像前缀和地址不一样：空就是「真的去掉前缀」，
+                    // 所以草稿一开始就等于配置值（见 `update::View::load`）。
+                    self.update.config.mirror = self.update.mirror_draft.trim().to_string();
                     self.update.notice = Some(match self.update.config.save() {
                         Ok(()) => {
                             crate::i18n::t("更新服务器已保存。", "Update server saved.").to_string()

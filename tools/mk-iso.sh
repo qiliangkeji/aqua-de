@@ -527,11 +527,20 @@ set gfxpayload=keep
 terminal_output gfxterm
 background_image /boot/grub/menu-bg.png
 
-# 唯一入口：ISO 启动就是正式系统。第一次进向导（账户 / 密码 / 语言 /
-# 地区 / 键盘），之后改动落在 AQUA-STATE 状态盘上；没有状态盘就退回
-# 内存盘，重启还原。
+# 正常入口：ISO 启动就是正式系统。第一次进向导（账户 / 密码 / 语言 /
+# 地区 / 键盘），之后改动落在 ext4 状态盘上。
+# 注意：没有可写 ext4 数据盘时**不会**自动退回内存盘——第一段 init 会停在
+# 救援页，要跑内存会话必须显式选下面的 RAM session 入口（等同于内核参数
+# aqua.state=ram）。
 menuentry "Aqua DE" {
   linux /live/vmlinuz rdinit=/init quiet splash loglevel=3 vt.global_cursor_default=0 consoleblank=0 plymouth.ignore-serial-consoles console=tty0 console=ttyS0,115200
+  initrd /live/initrd.img
+}
+
+# 内存会话入口：没有数据盘（或盘坏了）时先把桌面跑起来。改动重启全丢，
+# 适合排障和首次分区；和正常入口相比只多了 aqua.state=ram。
+menuentry "Start Aqua DE (RAM session, changes are lost on reboot)" {
+  linux /live/vmlinuz rdinit=/init aqua.state=ram quiet splash loglevel=3 vt.global_cursor_default=0 consoleblank=0 plymouth.ignore-serial-consoles console=tty0 console=ttyS0,115200
   initrd /live/initrd.img
 }
 

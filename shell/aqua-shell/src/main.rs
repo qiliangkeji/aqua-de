@@ -110,7 +110,7 @@ fn cmd_text(flags: &[String]) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-pub(crate) const BUILD_TAG: &str = "v164";
+pub(crate) const BUILD_TAG: &str = "v0.0.1";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let previous_hook = std::panic::take_hook();

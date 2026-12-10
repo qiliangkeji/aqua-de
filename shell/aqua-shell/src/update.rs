@@ -449,6 +449,12 @@ pub fn evaluate(build: &BuildInfo, manifest: &Manifest, channel: Channel) -> Ava
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub manifest_url: String,
+    /// 国内镜像前缀（`https://ghfast.top/` 这类）。空 = 直连。
+    ///
+    /// 客户端把前缀拼在 `manifest_url` 前面去取清单；清单里的 `rootfs_url`
+    /// 是相对地址，按「套过前缀的地址」补全后天然带着同一个前缀，
+    /// 所以更新包不用再单独套一遍。换镜像只改这一行。
+    pub mirror: String,
     pub channel: Channel,
     pub auto_check: bool,
     /// 上次检查的 unix 时间戳（秒）；0 = 从没检查过。
@@ -459,6 +465,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             manifest_url: String::new(),
+            mirror: String::new(),
             channel: Channel::Stable,
             auto_check: true,
             last_check: 0,
@@ -486,6 +493,9 @@ impl Config {
             if let Some(url) = values.get("manifest_url") {
                 config.manifest_url = url.clone();
             }
+            if let Some(mirror) = values.get("mirror") {
+                config.mirror = mirror.clone();
+            }
             if let Some(channel) = values.get("channel") {
                 config.channel = Channel::parse(channel);
             }
@@ -508,16 +518,23 @@ impl Config {
         let body = format!(
             "# Aqua DE 更新配置（设置 → 软件更新里改，也可以手改）\n\
              manifest_url={}\n\
+             mirror={}\n\
              channel={}\n\
              auto_check={}\n\
              last_check={}\n",
             self.manifest_url,
+            self.mirror,
             self.channel.key(),
             if self.auto_check { 1 } else { 0 },
             self.last_check
         );
         crate::atomic::write(&path, body.as_bytes())
             .map_err(|error| format!("写不进 {}：{error}", path.display()))
+    }
+
+    /// 实际去取的清单地址（套上镜像前缀之后的）。
+    pub fn effective_url(&self) -> String {
+        apply_mirror(&self.manifest_url, &self.mirror)
     }
 
     /// 距上次检查是否已经超过 `hours` 小时。
@@ -533,6 +550,26 @@ impl Config {
 
 fn is_remote(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// 给 http(s) 地址套上镜像前缀（`https://ghfast.top/` 这类）。
+///
+/// 只处理远程地址：本地路径和 `file://` 原样返回。已经带着同一前缀的地址
+/// 不再套第二遍——用户可能直接把镜像地址粘进设置页，重套会拼出
+/// `前缀/前缀/https://…` 这种取不到的地址。
+pub fn apply_mirror(url: &str, mirror: &str) -> String {
+    let mirror = mirror.trim();
+    if mirror.is_empty() || !is_remote(url) {
+        return url.to_string();
+    }
+    let mut prefix = mirror.to_string();
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    if url.starts_with(&prefix) {
+        return url.to_string();
+    }
+    format!("{prefix}{url}")
 }
 
 /// 把 `file://` 和裸路径都变成路径。
@@ -685,45 +722,58 @@ pub fn download(
     let total = expected_size.unwrap_or(0);
 
     if is_remote(url) {
-        let mut child = Command::new("curl")
-            .args(["-fL", "--retry", "3", "--connect-timeout", "10"])
-            // 断点续传：上一次下到一半的 `.part` 接着下，别让 1 GB 白费。
-            .args(["-C", "-", "-o"])
-            .arg(&partial)
-            .arg(url)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("启动 curl 失败：{error}"))?;
-
-        let mut last = 0u64;
+        // 镜像代理不一定支持 Range：带着半截 `.part` 续传会被 curl 以 33
+        // （服务器不支持字节范围）拒掉，之后就一直是这个错。这里丢掉半包
+        // 从头下一遍，比让用户自己去删 `.part` 强。
+        let mut resume = partial.exists();
         loop {
-            std::thread::sleep(Duration::from_millis(150));
-            let size = std::fs::metadata(&partial)
-                .map(|meta| meta.len())
-                .unwrap_or(0);
-            if size != last {
-                last = size;
-                progress(size, total);
+            let mut command = Command::new("curl");
+            command.args(["-fL", "--retry", "3", "--connect-timeout", "10"]);
+            if resume {
+                // 断点续传：上一次下到一半的 `.part` 接着下，别让 1 GB 白费。
+                command.args(["-C", "-"]);
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        let mut detail = String::new();
-                        if let Some(mut stderr) = child.stderr.take() {
-                            let _ = stderr.read_to_string(&mut detail);
-                        }
-                        return Err(format!(
-                            "下载失败（curl 退出码 {}）：{}",
-                            status.code().unwrap_or(-1),
-                            detail.trim()
-                        ));
-                    }
-                    break;
+            let mut child = command
+                .args(["-o"])
+                .arg(&partial)
+                .arg(url)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| format!("启动 curl 失败：{error}"))?;
+
+            let mut last = 0u64;
+            let status = loop {
+                std::thread::sleep(Duration::from_millis(150));
+                let size = std::fs::metadata(&partial)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                if size != last {
+                    last = size;
+                    progress(size, total);
                 }
-                Ok(None) => {}
-                Err(error) => return Err(format!("等待下载失败：{error}")),
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => {}
+                    Err(error) => return Err(format!("等待下载失败：{error}")),
+                }
+            };
+
+            if status.success() {
+                break;
             }
+            let code = status.code().unwrap_or(-1);
+            let mut detail = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut detail);
+            }
+            if resume && code == 33 {
+                let _ = std::fs::remove_file(&partial);
+                resume = false;
+                progress(0, total);
+                continue;
+            }
+            return Err(format!("下载失败（curl 退出码 {code}）：{}", detail.trim()));
         }
     } else {
         // 本地文件：分块复制，照样报进度，这样「从 U 盘导入」也有反馈。
@@ -1669,6 +1719,9 @@ pub struct View {
     pub history: Option<String>,
     /// 手动填的 manifest 地址（草稿）；空 = 用配置里的值。
     pub url_draft: String,
+    /// 镜像前缀草稿。和 `url_draft` 不同：它一进页面就等于配置里的值，
+    /// 这样点「保存」清空它才能真的把前缀去掉。
+    pub mirror_draft: String,
 }
 
 impl View {
@@ -1680,6 +1733,7 @@ impl View {
             config,
             ..Self::default()
         };
+        view.mirror_draft = view.config.mirror.clone();
         view.refresh_local();
         view
     }
@@ -1702,14 +1756,15 @@ impl View {
         )
     }
 
-    /// manifest 地址：页面里手填的优先。
+    /// manifest 地址：页面里手填的优先，并按配置套上镜像前缀。
     pub fn manifest_url(&self) -> String {
         let draft = self.url_draft.trim();
-        if draft.is_empty() {
-            self.config.manifest_url.clone()
+        let base = if draft.is_empty() {
+            self.config.manifest_url.as_str()
         } else {
-            draft.to_string()
-        }
+            draft
+        };
+        apply_mirror(base, &self.config.mirror)
     }
 
     pub fn progress_percent(&self) -> Option<f32> {
@@ -1810,12 +1865,15 @@ pub fn cli(flags: &[String]) -> bool {
 
     match verb {
         "status" => {
+            let config = Config::load();
             let build = BuildInfo::current();
             println!("version={}", build.version);
             println!("source={}", build.source);
             println!("build_time={}", build.build_time);
             println!("storage={}", build.storage.key());
-            println!("manifest_url={}", Config::load().manifest_url);
+            println!("manifest_url={}", config.manifest_url);
+            println!("mirror={}", config.mirror);
+            println!("effective_url={}", config.effective_url());
             if let Some(history) = last_history() {
                 println!("last={history}");
             }
@@ -1826,6 +1884,7 @@ pub fn cli(flags: &[String]) -> bool {
                 .get(1)
                 .cloned()
                 .unwrap_or_else(|| config.manifest_url.clone());
+            let url = apply_mirror(&url, &config.mirror);
             let build = BuildInfo::current();
             match check(&url, &build, config.channel) {
                 Availability::UpToDate => println!("up-to-date {}", build.version),
@@ -1846,6 +1905,7 @@ pub fn cli(flags: &[String]) -> bool {
                 .get(1)
                 .cloned()
                 .unwrap_or_else(|| config.manifest_url.clone());
+            let url = apply_mirror(&url, &config.mirror);
             let build = BuildInfo::current();
             let result = (|| {
                 let manifest = match check(&url, &build, config.channel) {
@@ -2438,5 +2498,65 @@ iso_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KB");
         assert_eq!(human_bytes(90 * 1024 * 1024), "90.0 MB");
+    }
+
+    #[test]
+    fn mirror_prefix_is_applied_exactly_once() {
+        let url = "https://github.com/qiliangkeji/aqua-de/releases/latest/download/update.txt";
+        // 没配前缀：原样返回
+        assert_eq!(apply_mirror(url, ""), url);
+        // 前缀尾部有没有 `/` 都拼得对
+        assert_eq!(
+            apply_mirror(url, "https://ghfast.top"),
+            format!("https://ghfast.top/{url}")
+        );
+        assert_eq!(
+            apply_mirror(url, "https://ghfast.top/"),
+            format!("https://ghfast.top/{url}")
+        );
+        // 用户直接把镜像地址粘进来时不能套第二遍
+        let mirrored = format!("https://ghfast.top/{url}");
+        assert_eq!(apply_mirror(&mirrored, "https://ghfast.top/"), mirrored);
+        // 本地路径（U 盘导入、单测）不套前缀
+        assert_eq!(
+            apply_mirror("/tmp/update.txt", "https://ghfast.top/"),
+            "/tmp/update.txt"
+        );
+    }
+
+    #[test]
+    fn manifest_relative_urls_keep_the_mirror_prefix() {
+        // 这是镜像方案能成立的关键：清单里的包地址是相对地址，
+        // 按「套过前缀的清单地址」补全，包自然也从同一个前缀下载。
+        let origin = "https://ghfast.top/https://github.com/qiliangkeji/aqua-de/releases/latest/download/update.txt";
+        let text = format!(
+            "format=1\nversion=2\nrootfs_url=rootfs-2.tar.gz\nrootfs_sha256={}\n",
+            "a".repeat(64)
+        );
+        let manifest = Manifest::parse(&text, origin).unwrap();
+        assert_eq!(
+            manifest.rootfs_url.as_deref(),
+            Some(
+                "https://ghfast.top/https://github.com/qiliangkeji/aqua-de/releases/latest/download/rootfs-2.tar.gz"
+            )
+        );
+    }
+
+    #[test]
+    fn view_manifest_url_applies_mirror_to_draft_and_config() {
+        let mut view = View::default();
+        view.config.manifest_url =
+            "https://github.com/qiliangkeji/aqua-de/releases/latest/download/update.txt".into();
+        view.config.mirror = "https://ghfast.top/".into();
+        assert_eq!(
+            view.manifest_url(),
+            "https://ghfast.top/https://github.com/qiliangkeji/aqua-de/releases/latest/download/update.txt"
+        );
+        // 页面里手填的地址同样套前缀：换服务器不该丢掉国内加速。
+        view.url_draft = "https://example.com/stable/update.txt".into();
+        assert_eq!(
+            view.manifest_url(),
+            "https://ghfast.top/https://example.com/stable/update.txt"
+        );
     }
 }

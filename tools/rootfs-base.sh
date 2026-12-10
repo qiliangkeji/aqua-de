@@ -67,14 +67,18 @@ AQUA_MIRROR=$MIRROR
 AQUA_BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
-# 更新服务器默认留空：这个仓库没有真实的发行服务，写个假地址只会让
-# 「检查更新」每次都报网络错误。填了才检查（设置 → 软件更新里也能改）。
+# 默认更新源：本仓库的 GitHub Release（tools/publish-update.sh 发布，
+# 清单固定叫 update.txt，所以地址不随版本变）。还没发布过时这个地址是 404，
+# 「检查更新」会报取清单失败，但不影响系统使用。
+# 国内加速在 mirror= 里填前缀；用户级配置 ~/.config/aqua-de/update.conf 覆盖这里。
 cat > "$ROOT/etc/aqua/update.conf" <<'EOF'
 # Aqua DE 更新配置（设置 → 软件更新里改，也可以手改这里）
 #
 # manifest_url 指向一份文本清单，格式见 tools/make-update-bundle.sh 的输出。
 # 留空 = 不检查；用户级配置文件 ~/.config/aqua-de/update.conf 会覆盖这里。
-manifest_url=
+manifest_url=https://github.com/qiliangkeji/aqua-de/releases/latest/download/update.txt
+# 国内镜像前缀（如 https://ghfast.top/）；空 = 直连。
+mirror=
 channel=stable
 auto_check=1
 EOF

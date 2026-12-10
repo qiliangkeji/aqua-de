@@ -503,8 +503,9 @@ pub enum Msg {
     CloseDefaultPicker,
     /// 诊断：跑一次 `aqua-doctor --quiet`，把 FAIL 行显示在卡片里。
     RunDoctor,
-    /// 软件更新：改 manifest 地址草稿 / 保存配置。
+    /// 软件更新：改 manifest 地址草稿 / 镜像前缀草稿 / 保存配置。
     UpdateUrlDraft(String),
+    UpdateMirrorDraft(String),
     SaveUpdateConfig,
     ToggleAutoUpdate(bool),
     SetUpdateChannel(crate::update::Channel),
@@ -6082,6 +6083,34 @@ fn software_update<'a>(app: &'a App, id: u64) -> Element<'a, Message> {
         selection: aqua.palette.accent.scale_alpha(0.35),
     });
 
+    let mirror = text_input(
+        t(
+            "镜像前缀，留空 = 直连（如 https://ghfast.top/）",
+            "Mirror prefix, empty = direct (e.g. https://ghfast.top/)",
+        ),
+        &view.mirror_draft,
+    )
+    .on_input(move |value| Message::Settings(id, Msg::UpdateMirrorDraft(value)))
+    .size(13)
+    .padding(Padding {
+        top: 7.0,
+        right: 9.0,
+        bottom: 7.0,
+        left: 9.0,
+    })
+    .width(Length::Fill)
+    .style(move |_theme: &iced::Theme, _status| text_input::Style {
+        background: iced::Background::Color(aqua.palette.fill_secondary),
+        border: iced::Border {
+            color: aqua.palette.separator,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        placeholder: aqua.palette.label_secondary,
+        value: aqua.palette.label,
+        selection: aqua.palette.accent.scale_alpha(0.35),
+    });
+
     let last_check = if view.config.last_check > 0 {
         chrono::DateTime::from_timestamp(view.config.last_check, 0)
             .map(|time| {
@@ -6280,6 +6309,14 @@ fn software_update<'a>(app: &'a App, id: u64) -> Element<'a, Message> {
                 ]
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
+                aqua_ui::gap(0.0, 8.0),
+                label(
+                    t("镜像前缀", "Mirror prefix"),
+                    TextStyle::Footnote,
+                    aqua.palette.label_secondary,
+                ),
+                aqua_ui::gap(0.0, 4.0),
+                mirror,
                 aqua_ui::gap(0.0, 6.0),
                 label(
                     i18n::t_fmt(

@@ -374,6 +374,30 @@ cleanup_root() {
   umount /iso 2>/dev/null || true
 }
 
+# ── 救援 shell ───────────────────────────────────────────────────────────────
+# 这里**绝对不能**返回：这段脚本是 PID 1，`exec` 进去的 sh 一旦退出（stdin
+# 拿不到输入 → EOF、或用户误敲 exit），init 就没了，内核立刻
+# `Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000`。
+# 用户在 VM 里看到的就是一屏堆栈，而不是「没有数据盘」那句人话。
+# 所以：stdin/stdout/stderr 明确接到能看能敲的控制台，sh 退出就重开，永不返回。
+rescue_shell() {
+  # tty0 是第一段所有提示本来就在写的地方（VT 上可见）；纯串口的机器再退回
+  # /dev/console。`mount --move /dev` 之后旧根的 /dev 会空掉，所以也看一眼
+  # 新根里的同一批节点。都没有就保持内核给的 fd——至少不会 panic。
+  for dev in /dev/tty0 /dev/console /newroot/dev/tty0 /newroot/dev/console; do
+    if [ -c "$dev" ]; then
+      exec <"$dev" >"$dev" 2>&1
+      break
+    fi
+  done
+  export PS1='aqua-rescue# '
+  while :; do
+    /bin/sh -i || true
+    printf '\n[aqua-rescue] shell exited; restarting in 3s. Reboot with: reboot -f\n\n'
+    sleep 3
+  done
+}
+
 fail() {
   log "FATAL: $*"
   if [ -c /dev/tty0 ]; then
@@ -382,7 +406,7 @@ fail() {
     printf 'Aqua DE could not mount its root filesystem.\n\n  %s\n\nDropping to a rescue shell in 20 seconds.\n' "$*" >/dev/tty0 2>/dev/null || true
   fi
   sleep 20
-  exec /bin/sh
+  rescue_shell
 }
 
 # 默认严格模式：没有可写 ext4 数据盘就不启动桌面，避免“看起来正常、
@@ -399,12 +423,13 @@ storage_fail() {
   Attach an ext4 data disk (any volume label) and reboot.
   For a temporary RAM session (changes WILL be lost on reboot), boot with:
         aqua.state=ram
+  (The GRUB menu also has this entry: "Start Aqua DE (RAM session)".)
 
   Dropping to a rescue shell in 15 seconds...
 MSG
   fi
   sleep 15
-  exec /bin/sh
+  rescue_shell
 }
 
 # 光驱要转起来、USB 要枚举，第一次 1.5 秒内找不到是正常现象；
