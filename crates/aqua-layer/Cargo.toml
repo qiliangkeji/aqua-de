@@ -2,7 +2,7 @@
 name = "aqua-layer"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license.workspace = true
 description = "layer-shell 多表面后端：把 Aqua DE 的每个外壳表面挂到 wayland 的 layer 上"
 
 # ── 纯逻辑部分 ──────────────────────────────────────────────

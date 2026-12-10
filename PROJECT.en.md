@@ -72,4 +72,4 @@ bash /build/mk-iso.sh <version>
 - Development happens mostly in VMs and on a small number of physical machines. GPU, audio, fingerprint and some wireless support depend on the kernel and niri.
 - The built-in apps cover light everyday work. Heavier documents, spreadsheets and presentations are left to ElyOffice.
 - Image updates, rollback and first-boot setup are implemented, but details are still being fixed.
-- The project is released under the MIT license.
+- The project is released under the GPLv3 license (see [LICENSE](LICENSE)).
