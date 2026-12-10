@@ -1,0 +1,1706 @@
+diff --git a/src/aqua_decor.rs b/src/aqua_decor.rs
+new file mode 100644
+index 0000000..6c220de
+--- /dev/null
++++ b/src/aqua_decor.rs
+@@ -0,0 +1,413 @@
++//! Aqua 风格的窗口装饰（服务端标题栏 / SSD）。
++//!
++//! 标题栏由 niri 直接作为窗口 tile 的渲染元素画出来，于是它和窗口共享同一套叠放
++//! 顺序、同一份 damage，不再有外挂 layer surface 的「框跟着窗口跑、框压在别的窗口上」
++//! 的问题——所有 Wayland 客户端自动都有这套外观。
++//!
++//! 几何：每个 tile 的高度里预留 `BAR_HEIGHT`，客户端内容整体下移 40px，
++//! 上面 40px 由这里画标题栏（见 `Tile::window_loc` / `Tile::request_tile_size`）。
++//!
++//! 圆角：`border.frag` 这个 shader 在 `border_width = 0` 时其实会**画满**整个圆角
++//! 矩形（`border_width > 0` 才是从中间挖空做成描边），所以直接用
++//! [`BorderRenderElement`] 当圆角实心矩形用：
++//!   * 标题栏：`bar_w × 40`，左上/右上圆角 `CORNER_RADIUS`，下方两角直角；
++//!   * 三颗灯：`DOT × DOT`，四角都是 `DOT / 2`，也就是正圆。
++//! 元素常驻在 `Tile` 里、每帧 `update()` 改参数（ID 不变，damage 正确），渲染时
++//! `clone().with_location()` 推出去。
++//!
++//! 没有 border shader 的渲染器自动退回 [`SolidColorBuffer`]（直角矩形）。
++//!
++//! 环境变量 `AQUA_DECOR=0` 关闭（默认开）。
++
++use niri_config::{Color, CornerRadius, GradientInterpolation};
++use smithay::backend::allocator::Fourcc;
++use smithay::backend::renderer::Color32F;
++use smithay::backend::renderer::element::Kind;
++use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
++
++use crate::render_helpers::border::BorderRenderElement;
++use crate::render_helpers::renderer::NiriRenderer;
++use crate::render_helpers::solid_color::SolidColorBuffer;
++use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
++
++/// 标题栏高度（和 aqua-shell 的 `metrics::TITLEBAR_COMPACT` 保持一致）。
++pub const BAR_HEIGHT: f64 = 40.0;
++
++/// 标题栏上方两角的圆角半径。
++///
++/// 要和窗口内容自己的 `geometry-corner-radius`（config.kdl 里是 16）一致，
++/// 否则标题栏和下面的内容在左右边缘会接不上、出现一个小台阶。
++pub const CORNER_RADIUS: f32 = 16.0;
++/// 红绿灯直径、间距、到左边缘的距离。
++const DOT: f64 = 12.0;
++const DOT_GAP: f64 = 8.0;
++const DOT_LEFT: f64 = 16.0;
++
++const BG_ACTIVE: Color32F = Color32F::new(0.972, 0.972, 0.976, 1.0);
++const BG_INACTIVE: Color32F = Color32F::new(0.925, 0.925, 0.933, 1.0);
++const HAIRLINE: Color32F = Color32F::new(0.855, 0.855, 0.867, 1.0);
++const LIGHT_ACTIVE: [Color32F; 3] = [
++    Color32F::new(1.0, 0.373, 0.341, 1.0),
++    Color32F::new(0.992, 0.737, 0.251, 1.0),
++    Color32F::new(0.271, 0.780, 0.333, 1.0),
++];
++const LIGHT_INACTIVE: [Color32F; 3] = [
++    Color32F::new(0.78, 0.78, 0.79, 1.0),
++    Color32F::new(0.78, 0.78, 0.79, 1.0),
++    Color32F::new(0.78, 0.78, 0.79, 1.0),
++];
++
++// ---- 窗口标题 ----
++//
++// 底色、分隔线、红绿灯都是纯几何（border shader 就够），但窗口标题是**文字**：
++// niri 里没有文字层，这里用 pangocairo 把整行标题光栅化成一张小图，再当纹理交给
++// GL 画上去（和热键浮层 `ui/hotkey_overlay.rs` 同一套做法）。
++//
++// 纹理按 (文字, 可用宽度, scale, 焦点) 缓存：标题没变时每帧只是把同一块纹理
++// 克隆出来画一遍——纹理 ID 稳定，damage tracker 认得出「这块没变」，不会让
++// 标题栏每帧都算脏；标题变了才重新光栅化并换一块纹理。
++
++/// 标题字号（logical px）。macOS 标题栏是 13pt。
++const TITLE_SIZE: f64 = 13.0;
++/// 标题左右各留的空位：左边红绿灯占 68，右边留一样多，标题才是真的居中。
++const TITLE_MARGIN: f64 = 76.0;
++/// 标题墨色（失焦时整条压到 45%）。
++const TITLE_INK: Color32F = Color32F::new(0.09, 0.09, 0.10, 1.0);
++const TITLE_INK_INACTIVE_ALPHA: f64 = 0.45;
++
++/// 缓存键：标题文字、可用宽度（物理像素）、缩放、是否聚焦。
++#[derive(Debug, PartialEq, Eq)]
++struct TitleKey {
++    text: String,
++    max_px: i32,
++    scale_bits: u64,
++    active: bool,
++}
++
++/// 一份光栅化结果。
++struct TitleRaster {
++    data: Vec<u8>,
++    width: i32,
++    height: i32,
++}
++
++/// 每扇窗一份的标题缓存。
++///
++/// 只缓存**光栅结果**，纹理每帧现建：niri 的 `TtyRenderer` 每帧换渲染上下文，
++/// 跨帧留着的 `TextureBuffer` 到下一帧就不是这个 frame 的了（`draw` 里
++/// `context_id` 对不上会静默跳过），所以纹理不能跨帧复用。一行 30×17 的
++/// 小图每帧重传一次，代价可以忽略；真正贵的是 pango 排版，那个仍然缓存。
++struct TitleCache {
++    key: Option<TitleKey>,
++    raster: Option<TitleRaster>,
++}
++
++impl std::fmt::Debug for TitleCache {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("TitleCache")
++            .field("key", &self.key)
++            .field("cached", &self.raster.is_some())
++            .finish()
++    }
++}
++
++pub fn enabled() -> bool {
++    match std::env::var_os("AQUA_DECOR") {
++        Some(v) => v != "0",
++        None => true,
++    }
++}
++
++/// 第 `index` 颗灯在标题栏里的圆心（相对标题栏左上角）。
++pub fn light_center(index: usize) -> (f64, f64) {
++    (
++        DOT_LEFT + DOT / 2. + index as f64 * (DOT + DOT_GAP),
++        BAR_HEIGHT / 2.,
++    )
++}
++
++/// 第 `index` 颗灯在标题栏里的左上角（相对标题栏左上角）。
++pub fn light_location(index: usize) -> (f64, f64) {
++    let (cx, cy) = light_center(index);
++    (cx - DOT / 2., cy - DOT / 2.)
++}
++
++/// 命中哪一颗红绿灯（坐标相对 tile 左上角）。不在灯上返回 `None`。
++pub fn light_at(x: f64, y: f64) -> Option<usize> {
++    if (y - BAR_HEIGHT / 2.).abs() > DOT / 2. + 4. {
++        return None;
++    }
++    for i in 0..3 {
++        let (cx, _) = light_center(i);
++        if (x - cx).abs() <= DOT / 2. + 4. {
++            return Some(i);
++        }
++    }
++    None
++}
++
++/// 一扇窗口的标题栏元素组（底色 / 下沿分隔线 / 三颗灯）。
++///
++/// 纯色 buffer 用于兜底（无 border shader 时）以及分隔线；圆角底色和三颗圆灯是
++/// 常驻的 [`BorderRenderElement`]，每帧只更新参数，ID 稳定。
++#[derive(Debug)]
++pub struct AquaDecor {
++    pub bg: SolidColorBuffer,
++    pub hairline: SolidColorBuffer,
++    pub lights: [SolidColorBuffer; 3],
++    bg_rrect: BorderRenderElement,
++    light_dots: [BorderRenderElement; 3],
++    /// 标题纹理缓存（见 [`TitleCache`]）。
++    title: std::cell::RefCell<TitleCache>,
++    /// 上一次 `update` 记下的状态：标题的光栅化要跟着这几样走。
++    active: bool,
++    scale: f64,
++    width: f64,
++}
++
++impl AquaDecor {
++    pub fn new() -> Self {
++        Self {
++            bg: SolidColorBuffer::new((1., 1.), [0., 0., 0., 0.]),
++            hairline: SolidColorBuffer::new((1., 1.), [0., 0., 0., 0.]),
++            lights: [
++                SolidColorBuffer::new((DOT, DOT), [0., 0., 0., 0.]),
++                SolidColorBuffer::new((DOT, DOT), [0., 0., 0., 0.]),
++                SolidColorBuffer::new((DOT, DOT), [0., 0., 0., 0.]),
++            ],
++            bg_rrect: BorderRenderElement::empty(),
++            light_dots: [
++                BorderRenderElement::empty(),
++                BorderRenderElement::empty(),
++                BorderRenderElement::empty(),
++            ],
++            title: std::cell::RefCell::new(TitleCache {
++                key: None,
++                raster: None,
++            }),
++            active: true,
++            scale: 1.,
++            width: 0.,
++        }
++    }
++
++    /// 圆角标题栏底色（左上/右上圆角，下方直角）。
++    pub fn bg_rrect(&self) -> &BorderRenderElement {
++        &self.bg_rrect
++    }
++
++    /// 第 `index` 颗灯的圆形元素。
++    pub fn light_dot(&self, index: usize) -> &BorderRenderElement {
++        &self.light_dots[index]
++    }
++
++    pub fn update(&mut self, tile_size: Size<f64, Logical>, active: bool, scale: f64) {
++        let bg_color = if active { BG_ACTIVE } else { BG_INACTIVE };
++        let colors = if active { LIGHT_ACTIVE } else { LIGHT_INACTIVE };
++
++        self.bg.update((tile_size.w, BAR_HEIGHT), bg_color);
++        self.hairline.update((tile_size.w, 1.), HAIRLINE);
++        for (buffer, color) in self.lights.iter_mut().zip(colors) {
++            buffer.update((DOT, DOT), color);
++        }
++
++        let bar_width = tile_size.w.max(CORNER_RADIUS as f64 * 2.);
++        let bar_size = Size::from((bar_width, BAR_HEIGHT));
++        let bar_radius = CornerRadius {
++            top_left: CORNER_RADIUS,
++            top_right: CORNER_RADIUS,
++            bottom_right: 0.,
++            bottom_left: 0.,
++        };
++        update_rrect(
++            &mut self.bg_rrect,
++            bar_size,
++            bg_color,
++            bar_radius,
++            scale,
++        );
++
++        let dot_size = Size::from((DOT, DOT));
++        let dot_radius = CornerRadius {
++            top_left: (DOT / 2.) as f32,
++            top_right: (DOT / 2.) as f32,
++            bottom_right: (DOT / 2.) as f32,
++            bottom_left: (DOT / 2.) as f32,
++        };
++        for (elem, color) in self.light_dots.iter_mut().zip(colors) {
++            update_rrect(elem, dot_size, color, dot_radius, scale);
++        }
++
++        // 标题纹理跟着这三样走，记下来给 `title_element` 用。
++        self.active = active;
++        self.scale = scale;
++        self.width = tile_size.w;
++    }
++
++    /// 标题栏里的窗口标题。
++    ///
++    /// 传进来的 `title` 为空（窗口还没报标题）就不画。调用方负责按 z 序 push：
++    /// 这个元素要压在底色之上、红绿灯之下。
++    pub fn title_element<R: NiriRenderer>(
++        &self,
++        renderer: &mut R,
++        title: &str,
++        location: Point<f64, Logical>,
++        alpha: f32,
++    ) -> Option<TextureRenderElement<R::NiriTextureId>> {
++        let max_px = ((self.width - TITLE_MARGIN * 2.) * self.scale).floor() as i32;
++        let key = TitleKey {
++            text: title.to_owned(),
++            max_px,
++            scale_bits: self.scale.to_bits(),
++            active: self.active,
++        };
++
++        let mut cache = self.title.borrow_mut();
++        if cache.key.as_ref() != Some(&key) {
++            // 先记 key 再光栅化：pango 排版失败也不要在下一帧重来一遍。
++            cache.raster = if title.is_empty() || max_px <= 8 || self.scale <= 0. {
++                None
++            } else {
++                raster_title(&key)
++            };
++            log::debug!(
++                "aqua-title {:?} width={} max_px={} scale={} raster={:?}",
++                key.text,
++                self.width,
++                max_px,
++                self.scale,
++                cache.raster.as_ref().map(|r| (r.width, r.height))
++            );
++            cache.key = Some(key);
++        }
++
++        let raster = cache.raster.as_ref()?;
++        let buffer = TextureBuffer::from_memory(
++            renderer,
++            &raster.data,
++            Fourcc::Argb8888,
++            (raster.width, raster.height),
++            false,
++            self.scale,
++            Transform::Normal,
++            Vec::new(),
++        )
++        .ok()?;
++        let size = buffer.logical_size();
++        let text_loc = Point::from((
++            location.x + ((self.width - size.w) / 2.).max(TITLE_MARGIN),
++            location.y + (BAR_HEIGHT - size.h) / 2.,
++        ));
++        Some(TextureRenderElement::from_texture_buffer(
++            buffer,
++            text_loc,
++            alpha,
++            None,
++            None,
++            Kind::Unspecified,
++        ))
++    }
++}
++
++/// 把一行标题光栅化成 ARGB 像素。
++///
++/// 字号按 `scale` 放大成物理像素再画（`TextureBuffer` 那边同样带 `scale`），
++/// 所以 HiDPI 下是清晰的矢量字形，不是放大位图。超宽时用 pango 的省略号截断。
++fn raster_title(key: &TitleKey) -> Option<TitleRaster> {
++    use pangocairo::cairo::{Antialias, Context, FontOptions, Format, ImageSurface};
++    use pangocairo::pango::{self, EllipsizeMode, FontDescription, Weight};
++
++    let scale = f64::from_bits(key.scale_bits);
++    if key.max_px <= 8 || scale <= 0. {
++        return None;
++    }
++
++    let mut font = FontDescription::from_string("sans");
++    font.set_absolute_size(TITLE_SIZE * scale * f64::from(pango::SCALE));
++    font.set_weight(Weight::Semibold);
++
++    // 先量一遍：标题短的时候画布就按文字宽度开，元素位置才好算居中。
++    let probe = ImageSurface::create(Format::ARgb32, 1, 1).ok()?;
++    let probe_cr = Context::new(&probe).ok()?;
++    let layout = pangocairo::functions::create_layout(&probe_cr);
++    layout.context().set_round_glyph_positions(false);
++    layout.set_font_description(Some(&font));
++    layout.set_text(&key.text);
++    let (text_w, text_h) = layout.pixel_size();
++
++    let width = text_w.clamp(1, key.max_px);
++    let height = text_h.max(1);
++    let surface = ImageSurface::create(Format::ARgb32, width, height).ok()?;
++    let cr = Context::new(&surface).ok()?;
++    // 灰阶抗锯齿：子像素抗锯齿会在字形边缘留下彩色描边，浅灰底上很明显。
++    if let Ok(mut options) = FontOptions::new() {
++        options.set_antialias(Antialias::Gray);
++        cr.set_font_options(&options);
++    }
++
++    let layout = pangocairo::functions::create_layout(&cr);
++    layout.context().set_round_glyph_positions(false);
++    layout.set_font_description(Some(&font));
++    layout.set_ellipsize(EllipsizeMode::End);
++    layout.set_width(key.max_px * pango::SCALE);
++    layout.set_text(&key.text);
++
++    let alpha = if key.active {
++        1.0
++    } else {
++        TITLE_INK_INACTIVE_ALPHA
++    };
++    cr.set_source_rgba(
++        f64::from(TITLE_INK.r()),
++        f64::from(TITLE_INK.g()),
++        f64::from(TITLE_INK.b()),
++        alpha,
++    );
++    cr.move_to(0., 0.);
++    pangocairo::functions::show_layout(&cr, &layout);
++    cr.status().ok()?;
++    drop(cr);
++
++    let data = surface.take_data().ok()?;
++    let data = data.to_vec();
++    // 空图（字体缺字、全裁掉）当没有：省得每帧传一张透明纹理。
++    let ink = data.iter().filter(|b| **b != 0).count();
++    log::debug!("aqua-title raster {}x{} text={:?}x{:?} ink={}", width, height, text_w, text_h, ink);
++    if ink == 0 {
++        return None;
++    }
++    Some(TitleRaster {
++        data,
++        width,
++        height,
++    })
++}
++
++/// 把 `elem` 更新成一块实心圆角矩形。
++///
++/// `border_width = 0` → shader 不做「挖空」，整块填满；圆角由 `corner_radius` 决定，
++/// 四角都等于半边长时就是正圆。
++fn update_rrect(
++    elem: &mut BorderRenderElement,
++    size: Size<f64, Logical>,
++    color: Color32F,
++    corner_radius: CornerRadius,
++    scale: f64,
++) {
++    let rect = Rectangle::from_size(size);
++    let color = Color::from_color32f(color);
++    elem.update(
++        size,
++        rect, // gradient_area
++        GradientInterpolation::default(),
++        color, // color_from
++        color, // color_to（同一个颜色 = 纯色填充）
++        0.,    // angle
++        rect,  // geometry
++        0.,    // border_width = 0 → 实心，不是描边
++        corner_radius,
++        scale as f32,
++        1., // alpha，真正渲染时再 with_alpha
++    );
++}
+diff --git a/src/backend/tty.rs b/src/backend/tty.rs
+index d15baca..5e10f0d 100644
+--- a/src/backend/tty.rs
++++ b/src/backend/tty.rs
+@@ -1962,6 +1962,14 @@ impl Tty {
+ 
+         // Hand them over to the DRM.
+         let drm_compositor = &mut surface.compositor;
++
++        // aqua：布局层请求过「整屏重画」就把 buffer age 清掉，这一帧一定全量重绘。
++        // 否则在 vmwgfx 上，叠放顺序变了但 damage 算成 0，屏幕上会残留旧的叠放结果
++        //（拖动结束的窗口看起来「掉到别的窗口下面」）。
++        if niri.layout.take_full_redraw_request() {
++            drm_compositor.reset_buffer_ages();
++        }
++
+         match drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags) {
+             Ok(res) => {
+                 let needs_sync = res.needs_sync()
+diff --git a/src/backend/winit.rs b/src/backend/winit.rs
+index 0e9abd5..637eda4 100644
+--- a/src/backend/winit.rs
++++ b/src/backend/winit.rs
+@@ -11,11 +11,13 @@ use smithay::backend::drm::DrmNode;
+ use smithay::backend::egl::EGLDevice;
+ use smithay::backend::input::InputTime;
+ use smithay::backend::renderer::damage::OutputDamageTracker;
++use smithay::backend::renderer::element::Element as _;
+ use smithay::backend::renderer::gles::GlesRenderer;
+ use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, Renderer};
+ use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
+ use smithay::input::keyboard::KeyboardSource;
+ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
++use smithay::utils::{Physical, Rectangle};
+ use smithay::reexports::calloop::LoopHandle;
+ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+ use smithay::reexports::winit::dpi::LogicalSize;
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 34ed8a0..1246adb 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -55,7 +55,7 @@ use crate::dbus::freedesktop_a11y::KbMonBlock;
+ #[cfg(feature = "dbus")]
+ use crate::dbus::gnome_shell::GlobalShortcutsPortalBinds;
+ use crate::layout::scrolling::ScrollDirection;
+-use crate::layout::{ActivateWindow, LayoutElement as _};
++use crate::layout::{ActivateWindow, HitType, LayoutElement as _};
+ use crate::niri::{CastTarget, Niri, PointerVisibility, State};
+ use crate::ui::mru::{WindowMru, WindowMruUi};
+ use crate::ui::screenshot_ui::ScreenshotUi;
+@@ -3161,9 +3161,15 @@ impl State {
+ 
+         self.niri.pointer_contents.clone_from(&under);
+ 
++        // 绝对指针设备（VMware/VNC、触摸板绝对模式、`--design` 下的 winit）走的是
++        // 这条路，历史上这里只发 `motion`，于是客户端**永远收不到**相对位移。
++        // aqua-shell 拖窗口靠相对增量才不会被「表面被自己挪走」污染，所以在
++        // `motion` 之后补一条 `relative_motion`：增量就是这一次的坐标差。
++        let prev_location = pointer.current_location();
++
+         pointer.motion(
+             self,
+-            under.surface,
++            under.surface.clone(),
+             &MotionEvent {
+                 location: pos,
+                 serial,
+@@ -3171,6 +3177,16 @@ impl State {
+             },
+         );
+ 
++        pointer.relative_motion(
++            self,
++            under.surface,
++            &RelativeMotionEvent {
++                delta: pos - prev_location,
++                delta_unaccel: pos - prev_location,
++                time: event.time(),
++            },
++        );
++
+         pointer.frame(self);
+ 
+         // contents_under() will return no surface when the hot corner should trigger, so
+@@ -3398,12 +3414,74 @@ impl State {
+                 }
+             }
+ 
+-            if let Some(mapped) = self.niri.window_under_cursor() {
++            // aqua 标题栏点击：双击空白处 zoom，红绿灯单击处理。
++            // 先把 hit 结果拷成 owned 值，避免 &Mapped 借用与
++            // self.niri.aqua_last_titlebar_click / layout 的可变借用冲突。
++            if button == Some(MouseButton::Left) && !pointer.is_grabbed() {
++                let aqua_hit = self
++                    .niri
++                    .window_under_cursor_hit()
++                    .map(|(mapped, hit)| (mapped.window.clone(), hit, mapped.id()));
++                if let Some((window, hit, mapped_id)) = aqua_hit {
++                    let on_bar = matches!(hit, HitType::AquaTitlebar { .. });
++                    if let HitType::AquaTitlebar { light: None } = hit {
++                        let now = std::time::Instant::now();
++                        let double = self
++                            .niri
++                            .aqua_last_titlebar_click
++                            .is_some_and(|(last, id)| {
++                                id == mapped_id
++                                    && now.duration_since(last) < Duration::from_millis(400)
++                            });
++                        self.niri.aqua_last_titlebar_click = Some((now, mapped_id));
++                        if double {
++                            self.niri.aqua_last_titlebar_click = None;
++                            self.niri.layout.aqua_toggle_zoom(&window);
++                            self.niri.queue_redraw_all();
++                            return;
++                        }
++                    } else if !on_bar {
++                        // 点别处就把「上一次标题栏点击」作废，避免隔空误判双击。
++                        self.niri.aqua_last_titlebar_click = None;
++                    }
++
++                    // aqua 红绿灯：合成器画的按钮，自己处理点击。
++                    if let HitType::AquaTitlebar { light: Some(index) } = hit {
++                        match index {
++                            // 红：关窗
++                            0 => {
++                                if let Some(toplevel) = window.toplevel() {
++                                    toplevel.send_close();
++                                }
++                            }
++                            // 黄：niri 26.04 没有最小化，先留空
++                            1 => (),
++                            // 绿：macOS 的 zoom——把窗口撑满工作区（菜单栏、Dock 让开），
++                            // 再点一次还原。这里用 `toggle_maximized` 而不是
++                            // `toggle_windowed_fullscreen`：后者只是让客户端以为自己全屏，
++                            // 窗口仍然待在原来那块浮动尺寸里，撑不满工作区；而
++                            // `set_maximized` 遇到浮动窗口会顺手把它收进平铺再最大化，
++                            // 还原时凭 `restore_to_floating` 回到浮动——正好是 macOS
++                            // 浮动窗口按绿灯「放大 / 还原」的来回。平铺窗口则等价于 Mod+M。
++                            2 => {
++                                self.niri.layout.aqua_toggle_zoom(&window);
++                                self.niri.queue_redraw_all();
++                            }
++                            _ => (),
++                        }
++                        return;
++                    }
++                }
++            }
++
++            if let Some((mapped, hit)) = self.niri.window_under_cursor_hit() {
+                 let window = mapped.window.clone();
+ 
+                 // Check if we need to start an interactive move.
+                 if button == Some(MouseButton::Left) && !pointer.is_grabbed() {
+-                    if is_overview_open || mod_down {
++                    let on_bar = matches!(hit, HitType::AquaTitlebar { .. });
++
++                    if is_overview_open || mod_down || on_bar {
+                         let location = pointer.current_location();
+ 
+                         if !is_overview_open {
+diff --git a/src/input/move_grab.rs b/src/input/move_grab.rs
+index b10db89..d5b3005 100644
+--- a/src/input/move_grab.rs
++++ b/src/input/move_grab.rs
+@@ -100,7 +100,13 @@ impl MoveGrab {
+ 
+                 layout.activate_window(&self.window);
+             }
+-            GestureState::Move => layout.interactive_move_end(&self.window),
++            GestureState::Move => {
++                layout.interactive_move_end(&self.window);
++                // aqua：松手后也把窗口钉在最上面。niri 结束拖动时是把 tile 重新塞回布局，
++                // 浮动窗口会回到原来的叠放位置，看起来就是「拖完反而被别的窗口盖住」。
++                // macOS 的语义是「你拖的这扇窗永远在上面」，这里补一次激活。
++                layout.activate_window(&self.window);
++            }
+             GestureState::ViewOffset => {
+                 layout.view_offset_gesture_end(Some(false));
+             }
+diff --git a/src/layout/floating.rs b/src/layout/floating.rs
+index db2193a..bba4442 100644
+--- a/src/layout/floating.rs
++++ b/src/layout/floating.rs
+@@ -320,6 +320,26 @@ impl<W: LayoutElement> FloatingSpace<W> {
+         })
+     }
+ 
++    /// aqua：按「焦点窗口在最上面」排好序的浮动窗口列表。
++    ///
++    /// niri 原本直接用 `tiles` 数组顺序：新窗口插在 0，之后叠放顺序就固定了，
++    /// 于是把一扇窗拖到别的窗上面、松手后又「掉回」原来的层，看起来就是
++    /// 「拖动的窗口跑到别人下面」。macOS 的语义是焦点窗口永远在最上面，
++    /// 渲染和命中测试都走这个顺序，两者才不会打架。
++    pub fn tiles_with_render_positions_active_first(
++        &self,
++        active: Option<&W::Id>,
++    ) -> Vec<(&Tile<W>, Point<f64, Logical>)> {
++        let mut tiles: Vec<_> = self.tiles_with_render_positions().collect();
++        if let Some(active) = active {
++            if let Some(i) = tiles.iter().position(|(t, _)| t.window().id() == active) {
++                let tile = tiles.remove(i);
++                tiles.insert(0, tile);
++            }
++        }
++        tiles
++    }
++
+     pub fn tiles_with_render_positions_mut(
+         &mut self,
+         round: bool,
+@@ -609,6 +629,16 @@ impl<W: LayoutElement> FloatingSpace<W> {
+         tile_pos: Point<f64, Logical>,
+         blocker: TransactionBlocker,
+     ) {
++        // 零时长关窗同样不能建 ClosingWindow：`AnimationState::Waiting`
++        // 会先画快照等事务；动画 off 时快照的像素和位置就是关窗前那一帧，
++        // 一旦事务晚到/没到，这条旧窗口就会一直留在屏幕上。v206 真机：
++        // 点 Dock 首次起 foot 时，niri 先建了一扇 514 宽的临时 tile 再换
++        // 成 700 宽，临时 tile 的关窗快照只剩一条白标题栏，压在终端首行
++        // 后面，输入后才被 foot 的重绘盖掉。直接不建，关窗就是硬切。
++        if self.options.animations.window_close.anim.is_instant() {
++            return;
++        }
++
+         let anim = Animation::new(
+             self.clock.clone(),
+             0.,
+@@ -961,14 +991,24 @@ impl<W: LayoutElement> FloatingSpace<W> {
+         self.move_by(Point::from((0., DIRECTIONAL_MOVE_PX)));
+     }
+ 
++    /// 直接把浮动窗口放到逻辑坐标 `pos`（绝对坐标，含工作区原点）。
++    ///
++    /// 与 `move_window` 的区别是：这里绕过 `PositionChange` 的相对/比例换算，用点灯前
++    /// 截图量到的渲染位置原样还原，避免浮点比例在往返中丢一两个像素。
++    pub fn set_window_logical_pos(&mut self, id: &W::Id, pos: Point<f64, Logical>) {
++        let idx = self.idx_of(id).unwrap();
++        self.data[idx].set_logical_pos(pos);
++        let pos = self.data[idx].pos;
++        self.tiles[idx].floating_pos = Some(pos);
++    }
++
+     pub fn move_window(
+         &mut self,
+         id: Option<&W::Id>,
+         x: PositionChange,
+         y: PositionChange,
+         animate: bool,
+-    ) {
+-        let Some(id) = id.or(self.active_window_id.as_ref()) else {
++    ) {        let Some(id) = id.or(self.active_window_id.as_ref()) else {
+             return;
+         };
+         let idx = self.idx_of(id).unwrap();
+@@ -1071,6 +1111,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
+         xray_pos: XrayPos,
+         view_rect: Rectangle<f64, Logical>,
+         focus_ring: bool,
++        active: Option<&W::Id>,
+         layer: RenderLayer,
+         push: &mut dyn FnMut(FloatingSpaceRenderElement<R>),
+     ) {
+@@ -1087,15 +1128,16 @@ impl<W: LayoutElement> FloatingSpace<W> {
+             }
+         }
+ 
+-        let active = self.active_window_id.clone();
+-        for (tile, tile_pos) in self.tiles_with_render_positions() {
++        // aqua：先 push 焦点窗口（元素列表靠前 = 最后绘制 = 最上面）。
++        let tiles = self.tiles_with_render_positions_active_first(active);
++        for (tile, tile_pos) in tiles {
+             // Skip tiles belonging to a different render layer.
+             if layer.is_normal() == tile.is_moving_between_workspaces() {
+                 continue;
+             }
+ 
+             // For the active tile, draw the focus ring.
+-            let focus_ring = focus_ring && Some(tile.window().id()) == active.as_ref();
++            let focus_ring = focus_ring && Some(tile.window().id()) == active;
+ 
+             let xray_pos = xray_pos.offset(tile_pos);
+             tile.render(ctx.r(), tile_pos, xray_pos, focus_ring, &mut |elem| {
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 3262624..67d1938 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -233,6 +233,10 @@ pub trait LayoutElement {
+     fn max_size(&self) -> Size<i32, Logical>;
+     fn is_wl_surface(&self, wl_surface: &WlSurface) -> bool;
+     fn has_ssd(&self) -> bool;
++    /// SSD 标题栏上要显示的窗口标题（没有标题的元素返回空串）。
++    fn title(&self) -> String {
++        String::new()
++    }
+     fn set_preferred_scale_transform(&self, scale: output::Scale, transform: Transform);
+     fn output_enter(&self, output: &Output);
+     fn output_leave(&self, output: &Output);
+@@ -372,6 +376,17 @@ pub struct Layout<W: LayoutElement> {
+     overview_progress: Option<OverviewProgress>,
+     /// Configurable properties of the layout.
+     options: Rc<Options>,
++    /// aqua：请求下一帧整屏重画。
++    ///
++    /// 叠放顺序（谁在谁上面）变化时，damage 跟踪器不一定能算出来——尤其在 vmwgfx 上，
++    /// 结果就是「窗口明明已经提到最上层，屏幕上还显示在下面」。请求一次整屏重画最稳。
++    force_full_redraw: bool,
++    /// aqua：新窗口打开后还要整屏重画的帧数。
++    ///
++    /// 外置应用（CEF/Electron/LibreOffice）首帧比 foot 慢得多，per-tile 的
++    /// `ExtraDamage` 只覆盖 10 帧，旧标题栏像素可能在它首帧之前就画上去，
++    /// 之后没人再擦。这里直接让 tty 后端连续 reset_buffer_ages()，整屏丢旧 buffer。
++    full_redraw_frames: u8,
+ }
+ 
+ #[derive(Debug)]
+@@ -546,6 +561,11 @@ pub enum HitType {
+         /// Whether the hit was on the tab indicator.
+         is_tab_indicator: bool,
+     },
++    /// The hit is on the aqua titlebar drawn by the compositor above the window content.
++    AquaTitlebar {
++        /// Which traffic light was hit (0 = close, 1 = minimize, 2 = zoom), if any.
++        light: Option<usize>,
++    },
+ }
+ 
+ #[derive(Debug)]
+@@ -636,6 +656,7 @@ impl HitType {
+         match &mut self {
+             HitType::Input { win_pos } => *win_pos += offset,
+             HitType::Activate { .. } => (),
++            HitType::AquaTitlebar { .. } => (),
+         }
+         self
+     }
+@@ -656,6 +677,7 @@ impl HitType {
+                 is_tab_indicator: false,
+             },
+             HitType::Activate { .. } => self,
++            HitType::AquaTitlebar { .. } => self,
+         }
+     }
+ }
+@@ -728,6 +750,8 @@ impl<W: LayoutElement> Layout<W> {
+             overview_open: false,
+             overview_progress: None,
+             options: Rc::new(options),
++            force_full_redraw: false,
++            full_redraw_frames: 0,
+         }
+     }
+ 
+@@ -753,6 +777,8 @@ impl<W: LayoutElement> Layout<W> {
+             overview_open: false,
+             overview_progress: None,
+             options: opts,
++            force_full_redraw: false,
++            full_redraw_frames: 0,
+         }
+     }
+ 
+@@ -978,6 +1004,10 @@ impl<W: LayoutElement> Layout<W> {
+         is_floating: bool,
+         activate: ActivateWindow,
+     ) -> Option<&Output> {
++        // 外置应用首帧慢：新窗口出现后先整屏重画 3 秒（60fps 约 180 帧），
++        // 不管旧标题栏是第几帧画上去的，都从 framebuffer 里清掉。
++        self.full_redraw_frames = self.full_redraw_frames.max(180);
++
+         let scrolling_height = height.map(SizeChange::from);
+         let id = window.id().clone();
+ 
+@@ -1155,6 +1185,10 @@ impl<W: LayoutElement> Layout<W> {
+         window: &W::Id,
+         transaction: Transaction,
+     ) -> Option<RemovedTile<W>> {
++        // 关窗也要擦旧 buffer；外置应用常带自己的阴影/圆角，最后一个 buffer
++        // 可能刚好在 damage 之外。给 1 秒整屏重画兜底。
++        self.full_redraw_frames = self.full_redraw_frames.max(60);
++
+         if let Some(state) = &self.interactive_move {
+             match state {
+                 InteractiveMoveState::Starting { window_id, .. } => {
+@@ -1584,6 +1618,9 @@ impl<W: LayoutElement> Layout<W> {
+                 if ws.activate_window(window) {
+                     *active_monitor_idx = monitor_idx;
+ 
++                    // aqua：提到上面了，下一帧整屏重画，别让旧像素留在屏幕上。
++                    self.force_full_redraw = true;
++
+                     // If currently in the middle of a vertical swipe between the target workspace
+                     // and some other, don't switch the workspace.
+                     match &mon.workspace_switch {
+@@ -1599,8 +1636,15 @@ impl<W: LayoutElement> Layout<W> {
+         }
+     }
+ 
+-    pub fn activate_window_without_raising(&mut self, window: &W::Id) {
+-        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
++    /// aqua：取走「下一帧整屏重画」的请求（渲染时调用）。
++    pub fn take_full_redraw_request(&mut self) -> bool {
++        let one_shot = std::mem::take(&mut self.force_full_redraw);
++        let frames = self.full_redraw_frames > 0;
++        self.full_redraw_frames = self.full_redraw_frames.saturating_sub(1);
++        one_shot || frames
++    }
++
++    pub fn activate_window_without_raising(&mut self, window: &W::Id) {        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+             if move_.tile.window().id() == window {
+                 return;
+             }
+@@ -1840,6 +1884,13 @@ impl<W: LayoutElement> Layout<W> {
+         self.monitors().map(|mon| &mon.output)
+     }
+ 
++    /// Aqua 绿灯 zoom 的入口：把窗口所在工作区交给 `Workspace::aqua_toggle_zoom`。
++    pub fn aqua_toggle_zoom(&mut self, window: &W::Id) {
++        if let Some(workspace) = self.workspaces_mut().find(|ws| ws.has_window(window)) {
++            workspace.aqua_toggle_zoom(window);
++        }
++    }
++
+     pub fn move_left(&mut self, focus: bool) {
+         let Some(workspace) = self.active_workspace_mut() else {
+             return;
+@@ -4005,11 +4056,17 @@ impl<W: LayoutElement> Layout<W> {
+         );
+ 
+         self.interactive_move = Some(InteractiveMoveState::Starting {
+-            window_id,
++            window_id: window_id.clone(),
+             pointer_delta: Point::from((0., 0.)),
+             pointer_ratio_within_window,
+         });
+ 
++        // aqua：一按下去就把窗口提到最上面（macOS 的语义）。
++        // 浮动窗口在 niri 里是按「创建顺序」叠放的，激活（activate_window）才会把它挪到最前；
++        // 而拖动开始到跨过阈值之前，tile 还留在工作区里、按原叠放顺序绘制，
++        // 于是会出现「拖着拖着窗口钻到别人下面」。在这里先提一次，后面的阶段就都在最上面了。
++        self.activate_window(&window_id);
++
+         for mon in self.monitors_mut() {
+             mon.dnd_scroll_gesture_begin();
+         }
+@@ -4305,6 +4362,10 @@ impl<W: LayoutElement> Layout<W> {
+             unreachable!()
+         };
+ 
++        // aqua：拖动结束、窗口落回布局时，叠放顺序和 damage 都可能对不上（vmwgfx 上尤其明显），
++        // 直接请求下一帧整屏重画，保证松手后看到的就是真实叠放。
++        self.force_full_redraw = true;
++
+         for mon in self.monitors_mut() {
+             mon.dnd_scroll_gesture_end();
+         }
+diff --git a/src/layout/scrolling.rs b/src/layout/scrolling.rs
+index 090149c..9f566a7 100644
+--- a/src/layout/scrolling.rs
++++ b/src/layout/scrolling.rs
+@@ -1544,6 +1544,16 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+         tile_pos: Point<f64, Logical>,
+         blocker: TransactionBlocker,
+     ) {
++        // 零时长关窗同样不能建 ClosingWindow：`AnimationState::Waiting`
++        // 会先画快照等事务；动画 off 时快照的像素和位置就是关窗前那一帧，
++        // 一旦事务晚到/没到，这条旧窗口就会一直留在屏幕上。v206 真机：
++        // 点 Dock 首次起 foot 时，niri 先建了一扇 514 宽的临时 tile 再换
++        // 成 700 宽，临时 tile 的关窗快照只剩一条白标题栏，压在终端首行
++        // 后面，输入后才被 foot 的重绘盖掉。直接不建，关窗就是硬切。
++        if self.options.animations.window_close.anim.is_instant() {
++            return;
++        }
++
+         let anim = Animation::new(
+             self.clock.clone(),
+             0.,
+diff --git a/src/layout/tile.rs b/src/layout/tile.rs
+index 2ff84fa..fe39563 100644
+--- a/src/layout/tile.rs
++++ b/src/layout/tile.rs
+@@ -28,6 +28,7 @@ use crate::render_helpers::resize::ResizeRenderElement;
+ use crate::render_helpers::shadow::ShadowRenderElement;
+ use crate::render_helpers::snapshot::RenderSnapshot;
+ use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
++use crate::render_helpers::texture::TextureRenderElement;
+ use crate::render_helpers::xray::{Xray, XrayPos};
+ use crate::render_helpers::{RenderCtx, RenderTarget};
+ use crate::utils::transaction::Transaction;
+@@ -59,6 +60,9 @@ pub struct Tile<W: LayoutElement> {
+     /// The backdrop for fullscreen windows.
+     fullscreen_backdrop: SolidColorBuffer,
+ 
++    /// Aqua 标题栏（合成器画的 SSD）。
++    aqua: crate::aqua_decor::AquaDecor,
++
+     /// Whether the tile should float upon unfullscreening.
+     pub(super) restore_to_floating: bool,
+ 
+@@ -75,6 +79,13 @@ pub struct Tile<W: LayoutElement> {
+     /// the window starts out in the tiling layout.
+     pub(super) floating_pos: Option<Point<f64, SizeFrac>>,
+ 
++    /// Aqua 绿灯 zoom：点下绿灯前记录的浮动几何。
++    ///
++    /// `floating_pos` / `floating_window_size` 是 niri 给平铺窗口还原浮动用的，数值可能来自
++    /// 客户端 `expected_size` 而不是实际渲染尺寸；macOS 的绿灯要求「点前什么样、还原就什么样」，
++    /// 所以另存一份点灯瞬间的渲染位置与客户端尺寸。
++    pub(super) aqua_zoom_restore: Option<(Point<f64, Logical>, Size<i32, Logical>)>,
++
+     /// Currently selected preset width index when this tile is floating.
+     pub(super) floating_preset_width_idx: Option<usize>,
+ 
+@@ -105,6 +116,14 @@ pub struct Tile<W: LayoutElement> {
+     /// Extra damage for clipped surface corner radius changes.
+     rounded_corner_damage: RoundedCornerDamage,
+ 
++    /// 接下来多少帧整屏都算 damage。
++    ///
++    /// 关掉开合/缩放动画后，niri 仍按当前元素几何算 damage；窗口从临时
++    /// 几何换成最终几何时，旧位置那条标题栏不在新元素的 bounds 里，就
++    /// 没有 damage 去擦，残留在 framebuffer 上（v202–v216 真机白条）。
++    /// 新窗口头几帧、以及尺寸跳变后，都要求整屏重绘，把旧像素彻底盖掉。
++    full_damage_frames: std::cell::Cell<u8>,
++
+     /// The view size for the tile's workspace.
+     ///
+     /// Used as the fullscreen target size.
+@@ -133,6 +152,8 @@ niri_render_elements! {
+         Offscreen = OffscreenRenderElement,
+         ExtraDamage = ExtraDamage,
+         BackgroundEffect = BackgroundEffectElement,
++        // Aqua SSD 标题栏的窗口标题：pangocairo 光栅化后当纹理画（见 aqua_decor）。
++        Title = TextureRenderElement<<R as NiriRenderer>::NiriTextureId>,
+     }
+ }
+ 
+@@ -200,9 +221,11 @@ impl<W: LayoutElement> Tile<W> {
+             shadow: Shadow::new(shadow_config),
+             sizing_mode,
+             fullscreen_backdrop: SolidColorBuffer::new((0., 0.), fullscreen_backdrop_color),
++            aqua: crate::aqua_decor::AquaDecor::new(),
+             restore_to_floating: false,
+             floating_window_size: None,
+             floating_pos: None,
++            aqua_zoom_restore: None,
+             floating_preset_width_idx: None,
+             floating_preset_height_idx: None,
+             open_animation: None,
+@@ -213,6 +236,7 @@ impl<W: LayoutElement> Tile<W> {
+             interactive_move_offset: Point::from((0., 0.)),
+             unmap_snapshot: None,
+             rounded_corner_damage: Default::default(),
++            full_damage_frames: std::cell::Cell::new(10),
+             view_size,
+             scale,
+             clock,
+@@ -358,13 +382,24 @@ impl<W: LayoutElement> Tile<W> {
+             let tile_change = self.tile_size().to_f64().to_point() - tile_size_from.to_point();
+             let tile_change = f64::max(tile_change.x.abs(), tile_change.y.abs());
+             let change = f64::max(change, tile_change);
+-            if change > RESIZE_ANIMATION_THRESHOLD {
++            // 零时长（`off` 或 `duration-ms 0`）同样不能建 ResizeAnimation：它的
++            // render 会把旧 tile 的离屏快照按 progress=0 画在新窗口下面；快照位置
++            // 还是旧几何，新窗口覆盖不到的那一条就永久留在 framebuffer 里。
++            // v202 真机：foot 启动时先从 514 宽改成 700 宽，旧 tile 的标题栏白条
++            // 就横在终端内容顶部，输入后才被 foot 自己的 damage 擦掉。
++            let resize_config = self.options.animations.window_resize.anim;
++            if change > RESIZE_ANIMATION_THRESHOLD && resize_config.is_instant() {
++                // 尺寸跳变且没有缩放动画：下一帧整屏重绘一次，擦掉旧几何
++                // 留在 framebuffer 里的标题栏/阴影，避免残影压在内容上。
++                self.full_damage_frames.set(10);
++            }
++            if change > RESIZE_ANIMATION_THRESHOLD && !resize_config.is_instant() {
+                 let anim = Animation::new(
+                     self.clock.clone(),
+                     0.,
+                     1.,
+                     0.,
+-                    self.options.animations.window_resize.anim,
++                    resize_config,
+                 );
+ 
+                 let fullscreen_to = if self.sizing_mode.is_fullscreen() {
+@@ -555,6 +590,10 @@ impl<W: LayoutElement> Tile<W> {
+         );
+ 
+         self.fullscreen_backdrop.resize(animated_tile_size);
++
++        if crate::aqua_decor::enabled() && !self.sizing_mode.is_fullscreen() {
++            self.aqua.update(animated_tile_size, is_active, self.scale);
++        }
+     }
+ 
+     pub fn scale(&self) -> f64 {
+@@ -577,12 +616,21 @@ impl<W: LayoutElement> Tile<W> {
+     }
+ 
+     pub fn start_open_animation(&mut self) {
++        let config = self.options.animations.window_open.anim;
++        if config.is_instant() {
++            // 零时长也会在起点画一帧 progress=0 的离屏快照；没有后续 damage 时
++            // 它会一直挂在屏幕上（v201 真机：终端标题栏白条压在内容顶部）。
++            // 直接不建 OpenAnimation，让窗口第一帧就是最终状态。
++            self.open_animation = None;
++            return;
++        }
++
+         self.open_animation = Some(OpenAnimation::new(Animation::new(
+             self.clock.clone(),
+             0.,
+             1.,
+             0.,
+-            self.options.animations.window_open.anim,
++            config,
+         )));
+     }
+ 
+@@ -794,7 +842,12 @@ impl<W: LayoutElement> Tile<W> {
+         // - During animations, the window remains centered within the tile; this is important for
+         //   the to/from fullscreen animation.
+         loc.x += (target_size.w - window_size.w) / 2.;
+-        loc.y += (target_size.h - window_size.h) / 2.;
++        if crate::aqua_decor::enabled() && !self.sizing_mode.is_fullscreen() {
++            // aqua SSD：窗口内容贴 tile 底部，上面留出 BAR_HEIGHT 给标题栏。
++            loc.y += target_size.h - window_size.h;
++        } else {
++            loc.y += (target_size.h - window_size.h) / 2.;
++        }
+ 
+         // Round to physical pixels.
+         loc = loc
+@@ -820,6 +873,11 @@ impl<W: LayoutElement> Tile<W> {
+             size.h += width * 2.;
+         }
+ 
++        // aqua SSD：tile 比客户端高出一个标题栏，布局仍按完整高度分配。
++        if crate::aqua_decor::enabled() {
++            size.h += crate::aqua_decor::BAR_HEIGHT;
++        }
++
+         size
+     }
+ 
+@@ -839,6 +897,10 @@ impl<W: LayoutElement> Tile<W> {
+             size.h += width * 2.;
+         }
+ 
++        if crate::aqua_decor::enabled() {
++            size.h += crate::aqua_decor::BAR_HEIGHT;
++        }
++
+         size
+     }
+ 
+@@ -927,6 +989,16 @@ impl<W: LayoutElement> Tile<W> {
+         let offset = self.bob_offset();
+         let point = point - offset;
+ 
++        // aqua SSD：标题栏是合成器画的，直接算在 tile 自己头上。
++        if crate::aqua_decor::enabled() && !self.sizing_mode.is_fullscreen() {
++            let bar_h = self.window_loc().y;
++            if bar_h > 0. && 0. <= point.y && point.y < bar_h {
++                return Some(HitType::AquaTitlebar {
++                    light: crate::aqua_decor::light_at(point.x, point.y),
++                });
++            }
++        }
++
+         if self.is_in_input_region(point) {
+             let win_pos = self.buf_loc() + offset;
+             Some(HitType::Input { win_pos })
+@@ -952,6 +1024,11 @@ impl<W: LayoutElement> Tile<W> {
+             size.h = f64::max(1., size.h - width * 2.);
+         }
+ 
++        // aqua SSD：顶部 BAR_HEIGHT 留给合成器画的标题栏，客户端内容整体下移。
++        if crate::aqua_decor::enabled() && !self.sizing_mode.is_fullscreen() {
++            size.h = f64::max(1., size.h - crate::aqua_decor::BAR_HEIGHT);
++        }
++
+         // The size request has to be i32 unfortunately, due to Wayland. We floor here instead of
+         // round to avoid situations where proportionally-sized columns don't fit on the screen
+         // exactly.
+@@ -1004,7 +1081,11 @@ impl<W: LayoutElement> Tile<W> {
+         let size = size.to_i32_round();
+         let rules = self.window.rules();
+         let size = rules.apply_max_size(size);
+-        let size = rules.apply_min_size(size);
++        let mut size = rules.apply_min_size(size);
++
++        if crate::aqua_decor::enabled() {
++            size.h = i32::max(1, size.h - crate::aqua_decor::BAR_HEIGHT as i32);
++        }
+ 
+         self.window
+             .request_size(size, SizingMode::Maximized, animate, transaction);
+@@ -1034,6 +1115,10 @@ impl<W: LayoutElement> Tile<W> {
+             size.h += width * 2.;
+         }
+ 
++        if crate::aqua_decor::enabled() {
++            size.h += crate::aqua_decor::BAR_HEIGHT;
++        }
++
+         size
+     }
+ 
+@@ -1075,6 +1160,20 @@ impl<W: LayoutElement> Tile<W> {
+     ) {
+         let _span = tracy_client::span!("Tile::render_inner");
+ 
++        let damage_frames = self.full_damage_frames.get();
++        if damage_frames > 0 {
++            self.full_damage_frames.set(damage_frames - 1);
++            // 一个足够大的 ExtraDamage，让 damage tracker 把整屏并进来；
++            // 元素本身不画任何像素，只负责扩大本帧重绘区域。
++            push(
++                ExtraDamage::new()
++                    .render(Rectangle::from_size(Size::<f64, Logical>::from((
++                        10000., 10000.,
++                    ))))
++                    .into(),
++            );
++        }
++
+         let scale = Scale::from(self.scale);
+         let fullscreen_progress = self.fullscreen_progress();
+         let expanded_progress = self.expanded_progress();
+@@ -1207,11 +1306,119 @@ impl<W: LayoutElement> Tile<W> {
+             }
+         }
+ 
++        // ---- aqua SSD：标题栏（AQUA_DECOR=1）----
++        // 画在 tile 顶部 40px（客户端内容已经整体下移）。元素常驻在 `self.aqua` 里、
++        // 每帧只更新参数，ID 稳定、damage 正确，跟着窗口一起排序。
++        //
++        // 注意 niri 的元素列表是**从上到下**收集、渲染时再 `rev()`（见 `niri.rs`），
++        // 所以这里要倒着 push：先三颗灯，再分隔线，最后底色。
++        //
++        // 有 border shader 时底色和三颗灯用圆角矩形（`border_width = 0` 会填满整个
++        // 圆角矩形），否则退回纯色直角。
++        // 只有 tile 真的给标题栏留出了 40px（`window_loc().y`）才画。
++        // 窗口刚映射时 niri 还没把 BAR_HEIGHT 加进 tile 尺寸，这一帧
++        // `window_loc().y` 是 0，若照画就会把标题栏画在**内容顶部**；下一帧
++        // tile 长高、标题栏回到上面，这一条白底却没有任何 damage 去擦，
++        // 就永远压在终端首行后面（v202/v203 真机：foot 顶部白条，输入后
++        // 才被 foot 自己的重绘盖掉）。等几何稳定再画，首帧宁可不画。
++        let bar_ready = window_loc.y >= crate::aqua_decor::BAR_HEIGHT - 0.5;
++        if crate::aqua_decor::enabled() && fullscreen_progress == 0. && bar_ready {
++            if BorderRenderElement::has_shader(ctx.renderer) {
++                for i in 0..3 {
++                    let (dx, dy) = crate::aqua_decor::light_location(i);
++                    push(
++                        self.aqua
++                            .light_dot(i)
++                            .clone()
++                            .with_alpha(win_alpha)
++                            .with_location(Point::from((location.x + dx, location.y + dy)))
++                            .into(),
++                    );
++                }
++                push(
++                    SolidColorRenderElement::from_buffer(
++                        &self.aqua.hairline,
++                        Point::from((
++                            location.x,
++                            location.y + crate::aqua_decor::BAR_HEIGHT - 1.,
++                        )),
++                        win_alpha,
++                        Kind::Unspecified,
++                    )
++                    .into(),
++                );
++                // 标题压在底色之上、红绿灯之下（push 越早越靠上，所以放在底色前）。
++                let title = self.window.title();
++                if let Some(elem) =
++                    self.aqua
++                        .title_element(&mut *ctx.renderer, &title, location, win_alpha)
++                {
++                    push(elem.into());
++                }
++                push(
++                    self.aqua
++                        .bg_rrect()
++                        .clone()
++                        .with_alpha(win_alpha)
++                        .with_location(location)
++                        .into(),
++                );
++            } else {
++                for (i, light) in self.aqua.lights.iter().enumerate() {
++                    let (dx, dy) = crate::aqua_decor::light_location(i);
++                    push(
++                        SolidColorRenderElement::from_buffer(
++                            light,
++                            Point::from((location.x + dx, location.y + dy)),
++                            win_alpha,
++                            Kind::Unspecified,
++                        )
++                        .into(),
++                    );
++                }
++                push(
++                    SolidColorRenderElement::from_buffer(
++                        &self.aqua.hairline,
++                        Point::from((
++                            location.x,
++                            location.y + crate::aqua_decor::BAR_HEIGHT - 1.,
++                        )),
++                        win_alpha,
++                        Kind::Unspecified,
++                    )
++                    .into(),
++                );
++                let title = self.window.title();
++                if let Some(elem) =
++                    self.aqua
++                        .title_element(&mut *ctx.renderer, &title, location, win_alpha)
++                {
++                    push(elem.into());
++                }
++                push(
++                    SolidColorRenderElement::from_buffer(
++                        &self.aqua.bg,
++                        location,
++                        win_alpha,
++                        Kind::Unspecified,
++                    )
++                    .into(),
++                );
++            }
++        }
++
+         // If we're not resizing, render the window itself.
+         let has_border_shader = BorderRenderElement::has_shader(ctx.renderer);
+         if !pushed_resize {
+             let geo = Rectangle::new(window_render_loc, window_size);
+-            let radius = radius.fit_to(window_size.w as f32, window_size.h as f32);
++            let mut radius = radius.fit_to(window_size.w as f32, window_size.h as f32);
++            if crate::aqua_decor::enabled() && fullscreen_progress == 0. {
++                // 上方两角的圆角由标题栏自己画（aqua_decor 的圆角矩形）；内容这块的
++                // 上两角要切平，否则内容自己的圆角会在标题栏下沿啃出一个缺口，
++                // 看着像两级台阶。
++                radius.top_left = 0.;
++                radius.top_right = 0.;
++            }
+ 
+             let clip_shader = ClippedSurfaceRenderElement::shader(ctx.renderer).cloned();
+             let clip = |elem| match elem {
+diff --git a/src/layout/workspace.rs b/src/layout/workspace.rs
+index 46f169b..b54d06c 100644
+--- a/src/layout/workspace.rs
++++ b/src/layout/workspace.rs
+@@ -1424,6 +1424,57 @@ impl<W: LayoutElement> Workspace<W> {
+         self.set_maximized(window, !current);
+     }
+ 
++    /// Aqua 绿灯：浮动窗口「放大 / 还原」。
++    ///
++    /// niri 的 `toggle_maximized` 对浮动窗口会把 tile 收进平铺再最大化，还原时只保证
++    /// 回到浮动、不保证回到点灯前的 frame（v144 真机还原到 y=34、高度少 73px）。
++    /// 这里在点灯前把「渲染位置 + 客户端尺寸」另存一份，还原后再原样放回去。
++    pub fn aqua_toggle_zoom(&mut self, window: &W::Id) {
++        // 不能只看 `scrolling.columns().contains(window)`：浮动窗口在 niri 内部也可能保留
++        // 一个同 id 的列（v145 真机就出现过“点绿灯没反应”），可靠的是窗口自己的
++        // pending sizing mode。
++        let maximized = self
++            .tiles()
++            .find(|tile| tile.window().id() == window)
++            .is_some_and(|tile| tile.window().pending_sizing_mode().is_maximized());
++
++        if maximized {
++            let saved = self
++                .scrolling
++                .tiles_mut()
++                .find(|tile| tile.window().id() == window)
++                .and_then(|tile| tile.aqua_zoom_restore.take());
++
++            self.set_maximized(window, false);
++
++            if let Some((pos, size)) = saved {
++                if self.floating.has_window(window) {
++                    self.floating.set_window_logical_pos(window, pos);
++                    self.floating
++                        .set_window_width(Some(window), SizeChange::SetFixed(size.w), false);
++                    self.floating
++                        .set_window_height(Some(window), SizeChange::SetFixed(size.h), false);
++                }
++            }
++        } else {
++            let saved = self
++                .tiles_with_render_positions()
++                .find(|(tile, _, _)| tile.window().id() == window)
++                .map(|(tile, pos, _)| (pos, tile.window().size()));
++
++            if let Some(saved) = saved {
++                if let Some(tile) = self
++                    .tiles_mut()
++                    .find(|tile| tile.window().id() == window)
++                {
++                    tile.aqua_zoom_restore = Some(saved);
++                }
++            }
++
++            self.set_maximized(window, true);
++        }
++    }
++
+     pub fn toggle_window_floating(&mut self, id: Option<&W::Id>) {
+         let active_id = self.active_window().map(|win| win.id().clone());
+         let target_is_active = id.is_none_or(|id| Some(id) == active_id.as_ref());
+@@ -1697,11 +1748,14 @@ impl<W: LayoutElement> Workspace<W> {
+ 
+         let view_rect = Rectangle::from_size(self.view_size);
+         let floating_focus_ring = focus_ring && self.floating_is_active();
++        // aqua：把「工作区真正聚焦的窗口」交给浮动层排序，焦点窗口永远画在最上面。
++        let focused = self.active_window().map(|win| win.id());
+         self.floating.render(
+             ctx,
+             xray_pos,
+             view_rect,
+             floating_focus_ring,
++            focused,
+             layer,
+             &mut |elem| push(elem.into()),
+         );
+@@ -1805,9 +1859,12 @@ impl<W: LayoutElement> Workspace<W> {
+     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
+         // This logic is consistent with tiles_with_render_positions().
+         if self.is_floating_visible() {
++            // aqua：和渲染用同一套顺序（焦点窗口在最上面），否则点到的和看到的不一致。
++            let focused = self.active_window().map(|win| win.id());
+             if let Some(rv) = self
+                 .floating
+-                .tiles_with_render_positions()
++                .tiles_with_render_positions_active_first(focused)
++                .into_iter()
+                 .find_map(|(tile, tile_pos)| HitType::hit_tile(tile, tile_pos, pos))
+             {
+                 return Some(rv);
+diff --git a/src/lib.rs b/src/lib.rs
+index d516838..ff39734 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,6 +4,7 @@ extern crate tracing;
+ #[cfg(feature = "dbus")]
+ pub mod a11y;
+ pub mod animation;
++pub mod aqua_decor;
+ pub mod backend;
+ pub mod cli;
+ pub mod cursor;
+diff --git a/src/main.rs b/src/main.rs
+index f9563ae..899774e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -31,7 +31,7 @@ use sd_notify::NotifyState;
+ use smithay::reexports::wayland_server::Display;
+ use tracing_subscriber::EnvFilter;
+ 
+-const DEFAULT_LOG_FILTER: &str = "niri=debug,smithay::backend::renderer::gles=error";
++const DEFAULT_LOG_FILTER: &str = "niri=warn,smithay::backend::renderer::gles=error";
+ 
+ #[cfg(feature = "profile-with-tracy-allocations")]
+ #[global_allocator]
+diff --git a/src/niri.rs b/src/niri.rs
+index 1412924..e6850df 100644
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -243,6 +243,9 @@ pub struct Niri {
+ 
+     pub start_time: Instant,
+ 
++    /// Aqua SSD 标题栏上一次左键按下的时间/窗口；用于双击放大/还原。
++    pub aqua_last_titlebar_click: Option<(Instant, MappedId)>,
++
+     /// Whether the at-startup=true window rules are active.
+     pub is_at_startup: bool,
+ 
+@@ -2913,6 +2916,7 @@ impl Niri {
+             display_handle,
+             is_session_instance,
+             start_time: Instant::now(),
++            aqua_last_titlebar_click: None,
+             is_at_startup: true,
+             clock: animation_clock,
+ 
+@@ -3696,6 +3700,11 @@ impl Niri {
+     /// The cursor may be inside the window's activation region, but not within the window's input
+     /// region.
+     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<&Mapped> {
++        self.window_under_hit(pos).map(|(window, _)| window)
++    }
++
++    /// Like [`Self::window_under`], but also returns how the window was hit.
++    pub fn window_under_hit(&self, pos: Point<f64, Logical>) -> Option<(&Mapped, HitType)> {
+         if self.exit_confirm_dialog.is_open()
+             || self.is_locked()
+             || self.screenshot_ui.is_open()
+@@ -3714,15 +3723,19 @@ impl Niri {
+             .layout
+             .interactive_moved_window_under(output, pos_within_output)
+         {
+-            return Some(window);
++            return Some((
++                window,
++                HitType::Input {
++                    win_pos: Point::from((0., 0.)),
++                },
++            ));
+         }
+ 
+         if self.is_layout_obscured_under(output, pos_within_output) {
+             return None;
+         }
+ 
+-        let (window, _loc) = self.layout.window_under(output, pos_within_output)?;
+-        Some(window)
++        self.layout.window_under(output, pos_within_output)
+     }
+ 
+     /// Returns the window under the cursor to be activated.
+@@ -3734,6 +3747,12 @@ impl Niri {
+         self.window_under(pos)
+     }
+ 
++    /// Like [`Self::window_under_cursor`], but also returns how the window was hit.
++    pub fn window_under_cursor_hit(&self) -> Option<(&Mapped, HitType)> {
++        let pos = self.seat.get_pointer().unwrap().current_location();
++        self.window_under_hit(pos)
++    }
++
+     /// Returns contents under the given point.
+     ///
+     /// We don't have a proper global space for all windows, so this function converts window
+@@ -3944,6 +3963,41 @@ impl Niri {
+                 rv.overview = true;
+             }
+ 
++            // 被点中/正在拖的 aqua 内置窗口渲染时被提到了真实窗口之上（见 render()），
++            // 命中测试必须一致：否则"看着在最上面"的那扇窗点下去，点到的是它下面的窗口。
++            let aqua_focus_under = || {
++                if is_overview_open {
++                    return None;
++                }
++
++                let layer_surface = self.focused_aqua_window()?;
++                let mapped = self.mapped_layer_surfaces.get(layer_surface)?;
++                if mapped.place_within_backdrop() {
++                    return None;
++                }
++
++                let mut layer_pos_within_output =
++                    layers.layer_geometry(layer_surface)?.loc.to_f64();
++                layer_pos_within_output += mapped.bob_offset();
++
++                // Bottom 层跟着 workspace 一起走。
++                let (_, geo) = mon.workspace_under(pos_within_output)?;
++                layer_pos_within_output += geo.loc;
++
++                let surface_type = WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE;
++                layer_surface
++                    .surface_under(pos_within_output - layer_pos_within_output, surface_type)
++                    .map(|(surface, pos_within_layer)| {
++                        (
++                            (surface, pos_within_layer.to_f64() + layer_pos_within_output),
++                            layer_surface,
++                        )
++                    })
++                    .map(|(s, l)| (Some(s), (None, Some(l.clone()))))
++            };
++
++            under = under.or_else(aqua_focus_under);
++
+             under = under.or_else(interactive_moved_window_under);
+ 
+             if !is_overview_open {
+@@ -4931,6 +4985,9 @@ impl Niri {
+         // Get layer-shell elements.
+         let layer_map = layer_map_for_output(output);
+ 
++        // 被点中/正在拖的 aqua 内置窗口：Bottom 那一遍要跳过它，稍后单独提到窗口之上。
++        let aqua_focus = self.focused_aqua_window();
++
+         // We use macros instead of closures to avoid borrowing issues (renderer and push() go
+         // into different functions).
+         macro_rules! push_popups_from_layer {
+@@ -5037,6 +5094,23 @@ impl Niri {
+                 push_popups_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
+             }
+ 
++            // 被点中/正在拖的 aqua 内置窗口：提到真实窗口之上（仍在 Top 层之下）。
++            if let Some(surface) = aqua_focus {
++                if let (Some(mapped), Some(geo)) = (
++                    self.mapped_layer_surfaces.get(surface),
++                    layer_map.layer_geometry(surface),
++                ) {
++                    let loc = geo.loc.to_f64();
++                    mapped.render_normal(
++                        ctx.r(),
++                        None,
++                        loc,
++                        XrayPos::default(),
++                        &mut |elem| push(elem.into()),
++                    );
++                }
++            }
++
+             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
+ 
+             for (ws, geo) in mon.workspaces_with_render_geo() {
+@@ -5050,7 +5124,16 @@ impl Niri {
+                 // damage tracker.
+                 let ns = Some(ws.id().get() as usize);
+                 let xray_pos = XrayPos::new(geo.loc, zoom);
+-                push_normal_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
++                self.render_layer_normal_excluding(
++                    ctx.r(),
++                    ns,
++                    &layer_map,
++                    Layer::Bottom,
++                    xray_pos,
++                    false,
++                    aqua_focus,
++                    process!(geo),
++                );
+                 push_normal_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
+ 
+                 process!(geo)(ws.render_background());
+@@ -5190,6 +5273,27 @@ impl Niri {
+     }
+ 
+     fn render_layer_normal<R: NiriRenderer>(
++        &self,
++        ctx: RenderCtx<R>,
++        ns: Option<usize>,
++        layer_map: &LayerMap,
++        layer: Layer,
++        xray_pos: XrayPos,
++        for_backdrop: bool,
++        push: &mut dyn FnMut(LayerSurfaceRenderElement<R>),
++    ) {
++        self.render_layer_normal_excluding(
++            ctx, ns, layer_map, layer, xray_pos, for_backdrop, None, push,
++        );
++    }
++
++    /// 同 [`Self::render_layer_normal`]，但可以跳过某一个表面。
++    ///
++    /// aqua 的内置窗口（layer-shell，namespace `aqua-window`）平时在 Bottom 层，会被真实
++    /// 窗口盖住；被点中/正在拖的那一扇要在 Bottom 这遍里跳过，稍后单独提到窗口之上画，
++    /// 否则拖它的时候会从别的窗口底下穿过去。
++    #[allow(clippy::too_many_arguments)]
++    fn render_layer_normal_excluding<R: NiriRenderer>(
+         &self,
+         mut ctx: RenderCtx<R>,
+         ns: Option<usize>,
+@@ -5197,15 +5301,28 @@ impl Niri {
+         layer: Layer,
+         xray_pos: XrayPos,
+         for_backdrop: bool,
++        exclude: Option<&LayerSurface>,
+         push: &mut dyn FnMut(LayerSurfaceRenderElement<R>),
+     ) {
+         for (mapped, geo) in self.layers_in_render_order(layer_map, layer, for_backdrop) {
++            if let Some(exclude) = exclude {
++                if mapped.surface() == exclude {
++                    continue;
++                }
++            }
++
+             let loc = geo.loc.to_f64();
+             let xray_pos = xray_pos.offset(loc);
+             mapped.render_normal(ctx.r(), ns, loc, xray_pos, push);
+         }
+     }
+ 
++    /// 当前被点中（或正在拖）的 aqua 内置窗口。
++    fn focused_aqua_window(&self) -> Option<&LayerSurface> {
++        let surface = self.layer_shell_on_demand_focus.as_ref()?;
++        surface.namespace().starts_with("aqua-window").then_some(surface)
++    }
++
+     fn render_layer_popups<R: NiriRenderer>(
+         &self,
+         mut ctx: RenderCtx<R>,
+diff --git a/src/render_helpers/border.rs b/src/render_helpers/border.rs
+index 428806f..bcd3b42 100644
+--- a/src/render_helpers/border.rs
++++ b/src/render_helpers/border.rs
+@@ -221,6 +221,11 @@ impl BorderRenderElement {
+         self
+     }
+ 
++    pub fn with_alpha(mut self, alpha: f32) -> Self {
++        self.inner = self.inner.with_alpha(alpha);
++        self
++    }
++
+     pub fn has_shader(renderer: &mut impl NiriRenderer) -> bool {
+         Shaders::get(renderer)
+             .program(ProgramType::Border)
+diff --git a/src/window/mapped.rs b/src/window/mapped.rs
+index 8e75485..a7c93e2 100644
+--- a/src/window/mapped.rs
++++ b/src/window/mapped.rs
+@@ -634,6 +634,18 @@ impl LayoutElement for Mapped {
+         self.window.geometry().size
+     }
+ 
++    /// SSD 标题栏的标题：xdg-shell 的 title；没报标题时退回 app_id，
++    /// 免得标题栏是一条什么都没有的白条（macOS 上总有东西可读）。
++    fn title(&self) -> String {
++        let (title, app_id) = with_toplevel_role(self.toplevel(), |role| {
++            (role.title.clone(), role.app_id.clone())
++        });
++        match title {
++            Some(title) if !title.is_empty() => title,
++            _ => app_id.unwrap_or_default(),
++        }
++    }
++
+     fn buf_loc(&self) -> Point<i32, Logical> {
+         Point::from((0, 0)) - self.window.geometry().loc
+     }
+diff --git a/niri-config/src/animations.rs b/niri-config/src/animations.rs
+index d54f379..935d602 100644
+--- a/niri-config/src/animations.rs
++++ b/niri-config/src/animations.rs
+@@ -112,6 +112,24 @@ pub struct Animation {
+     pub kind: Kind,
+ }
+ 
++impl Animation {
++    /// 不产生任何中间帧：显式 `off`，或 `duration-ms 0` 的 easing。
++    ///
++    /// 动画起点那一帧的 progress 仍是 `from`（0），所以哪怕时长是 0，只要还建了
++    /// `OpenAnimation`，就会先画一帧 0% 的离屏快照；之后没有新的 damage，这一帧
++    /// 会一直留在 framebuffer 里。开合这种一次性动画必须在这里就跳过。
++    pub fn is_instant(self) -> bool {
++        self.off
++            || matches!(
++                self.kind,
++                Kind::Easing(EasingParams {
++                    duration_ms: 0,
++                    ..
++                })
++            )
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ pub enum Kind {
+     Easing(EasingParams),
+@@ -907,3 +925,31 @@ where
+         })
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn off_and_zero_duration_are_instant() {
++        assert!(Animation::new_off().is_instant());
++
++        let zero = Animation {
++            off: false,
++            kind: Kind::Easing(EasingParams {
++                duration_ms: 0,
++                curve: Curve::Linear,
++            }),
++        };
++        assert!(zero.is_instant());
++
++        let normal = Animation {
++            off: false,
++            kind: Kind::Easing(EasingParams {
++                duration_ms: 150,
++                curve: Curve::EaseOutExpo,
++            }),
++        };
++        assert!(!normal.is_instant());
++    }
++}

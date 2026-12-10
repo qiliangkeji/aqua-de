@@ -1,0 +1,155 @@
+# Aqua DE 开机动画（BOOT-PLAN v1.3 §5.1 P0，Plymouth script 主题）。
+#
+# 画面：纯黑底 + 白色 Aqua 品牌标（120×120 @1600×900，垂直 42%）+ 进度条
+#       （240×6，垂直 58%，底 #3A3A3C、填充 #FFFFFF）。按屏高 /900 缩放。
+# 资产：logo.png 由 tools/gen-boot-logo 校验存在，内容来自用户品牌 SVG
+#       （assets/brand/aqua-mark-boot.png），和菜单栏 / 关于本机是同一个标。
+#
+# 进度来源（两条通道，都只进不退）：
+#   1) /init 每阶段 `plymouth system-update --progress=NN` → SetSystemUpdateFunction；
+#   2) /init 每阶段 `plymouth update --status="AQUA NN"`     → SetUpdateStatusFunction。
+#   第二条是兜底：只多 6 次字符串比较，省得某一版 plymouth 改了 system-update
+#   的语义就整条进度条不动。两条同时到达时取大值，仍然单调。
+#
+# 缓动：60Hz 下每帧逼近目标 28%，约 150 ms 到 95%；到 100% 由 /init 停 150 ms
+#       再 `plymouth quit --retain-splash` 交棒给 niri。
+
+Plymouth.SetRefreshRate(60);
+
+# 背景纯黑：与 niri 的 `layout { background-color "#000000" }` 同色，
+# --retain-splash 退出后 niri 首帧也是黑的，交棒不闪白。
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+state.laid_out = 0;
+state.target = 0;
+state.progress = 0;
+state.fill_w = -1;
+state.seen = 0;
+state.frames = 0;
+logo.fade = 0;
+bar.fade = 0;
+
+fun layout ()
+  {
+    screen.w = Window.GetWidth();
+    if (screen.w > 0)
+      {
+        screen.h = Window.GetHeight();
+        screen.scale = screen.h / 900;
+        if (screen.scale < 0.55) screen.scale = 0.55;
+
+        logo.size = Math.Int (120 * screen.scale);
+        if (logo.size < 48) logo.size = 48;
+        logo.raw = Image ("logo.png");
+        logo.image = logo.raw.Scale (logo.size, logo.size);
+        logo.sprite = Sprite (logo.image);
+        logo.sprite.SetPosition (Math.Int (screen.w / 2 - logo.size / 2),
+                                 Math.Int (screen.h * 0.42 - logo.size / 2), 10);
+        logo.sprite.SetOpacity (0);
+
+        bar.w = Math.Int (240 * screen.scale);
+        if (bar.w < 40) bar.w = 40;
+        bar.h = Math.Int (6 * screen.scale);
+        if (bar.h < 3) bar.h = 3;
+        bar.x = Math.Int (screen.w / 2 - bar.w / 2);
+        bar.y = Math.Int (screen.h * 0.58 - bar.h / 2);
+
+        bar.bg_raw = Image ("bar-bg.png");
+        bar.bg_image = bar.bg_raw.Scale (bar.w, bar.h);
+        bar.fill_raw = Image ("bar-fill.png");
+        bar.fill_image = bar.fill_raw.Scale (bar.w, bar.h);
+        bar.bg = Sprite (bar.bg_image);
+        bar.fill = Sprite (bar.fill_image);
+        bar.bg.SetPosition (bar.x, bar.y, 10);
+        bar.fill.SetPosition (bar.x, bar.y, 11);
+        bar.bg.SetOpacity (0);
+        bar.fill.SetOpacity (0);
+
+        state.laid_out = 1;
+      }
+  }
+
+fun set_target (v)
+  {
+    state.seen = 1;
+    if (v > 1) v = 1;
+    if (v > state.target) state.target = v;
+  }
+
+fun on_system_update (progress)
+  {
+    set_target (progress / 100);
+  }
+
+fun on_status (text)
+  {
+    if (text == "AQUA 10") set_target (0.10);
+    if (text == "AQUA 30") set_target (0.30);
+    if (text == "AQUA 50") set_target (0.50);
+    if (text == "AQUA 65") set_target (0.65);
+    if (text == "AQUA 80") set_target (0.80);
+    if (text == "AQUA 90") set_target (0.90);
+    if (text == "AQUA 100") set_target (1.0);
+  }
+
+fun refresh ()
+  {
+    if (state.laid_out == 0)
+      {
+        layout ();
+        return;
+      }
+
+    state.frames += 1;
+
+    # 两条通道都没动静时（理论上不会发生）也要有点反馈：2 秒后缓慢爬到 9%，
+    # 不越过 0.09，真状态一到就跳上去——仍然只进不退。
+    if (state.seen == 0 && state.frames > 120 && state.target < 0.09)
+      {
+        state.target += 0.002;
+      }
+
+    if (logo.fade < 1)
+      {
+        logo.fade += 0.0556;          # 300 ms @60Hz
+        if (logo.fade > 1) logo.fade = 1;
+        logo.sprite.SetOpacity (logo.fade);
+      }
+
+    if (bar.fade < 1)
+      {
+        bar.fade += 0.0833;           # 200 ms @60Hz
+        if (bar.fade > 1) bar.fade = 1;
+        bar.bg.SetOpacity (bar.fade * 0.9);
+        bar.fill.SetOpacity (bar.fade);
+      }
+
+    if (state.progress < state.target)
+      {
+        state.progress += (state.target - state.progress) * 0.28;
+        if (state.target - state.progress < 0.004) state.progress = state.target;
+      }
+    if (state.target >= 1 && state.progress > 0.99) state.progress = 1;
+
+    w = Math.Int (bar.w * state.progress);
+    if (w > bar.w) w = bar.w;
+    if (w != state.fill_w)
+      {
+        state.fill_w = w;
+        if (w < 1)
+          {
+            bar.fill.SetOpacity (0);
+          }
+        else
+          {
+            bar.fill.SetImage (bar.fill_image.Crop (0, 0, w, bar.h));
+            bar.fill.SetOpacity (bar.fade);
+          }
+      }
+  }
+
+layout ();
+Plymouth.SetRefreshFunction (refresh);
+Plymouth.SetSystemUpdateFunction (on_system_update);
+Plymouth.SetUpdateStatusFunction (on_status);

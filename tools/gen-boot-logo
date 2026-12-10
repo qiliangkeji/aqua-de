@@ -1,0 +1,291 @@
+// tools/gen-boot-logo —生成开机动画用的进度条 PNG（一次性工具）。
+//
+// 为什么用「无依赖 Rust」而不是 Python/PIL 或 ImageMagick：
+// 构建机 aqua-builder 上没有 PIL，也没有 convert/rsvg；这个工具必须能在
+// 构建机上从源码复现资产。它自带 PNG（zlib 流 + CRC32）与圆角光栅化，
+// 只用 rustc 就能跑，不往 Cargo.toml 里加任何 crate：
+//
+//   rustc --crate-name gen_boot_logo -O -o /tmp/gen-boot-logo tools/gen-boot-logo
+//   /tmp/gen-boot-logo assets/boot
+//
+// 输出（覆盖写）：
+//   bar-bg.png 240×6，圆角 3，底 #3A3A3C
+//   bar-fill.png 240×6，圆角 3，填充 #FFFFFF
+//
+// logo.png 不再由这里画。系统品牌标已经统一成 `assets/brand/aqua-mark.svg`，
+// 开机图 `assets/boot/logo.png` 是由该 SVG 导出的 1024×1024 白色 PNG，
+// 作为源资产提交；这个工具只校验它在，绝不覆盖成另一套轮廓。
+
+use std::env;
+use std::fs;
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+
+// 每像素 4×4 子采样：边缘用覆盖度做抗锯齿。
+const SS: usize = 4;
+
+// ── 光栅化 ───────────────────────────────────────────────────────────
+
+/// 圆角矩形的覆盖度（半径 r，矩形 0,0,w,h）。
+fn rounded_rect_cov(cov: &mut [u8], w: usize, h: usize, r: f64) {
+    let max = (SS * SS) as u8;
+    for py in 0..h {
+        for px in 0..w {
+            let mut hits = 0u8;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let x = px as f64 + (sx as f64 + 0.5) / SS as f64;
+                    let y = py as f64 + (sy as f64 + 0.5) / SS as f64;
+                    let cx = x.clamp(r, w as f64 - r);
+                    let cy = y.clamp(r, h as f64 - r);
+                    let dx = x - cx;
+                    let dy = y - cy;
+                    if dx * dx + dy * dy <= r * r {
+                        hits += 1;
+                    }
+                }
+            }
+            let v = hits.min(max);
+            cov[py * w + px] = v;
+        }
+    }
+}
+
+// ── PNG 编码（zlib 流用「固定 Huffman + 游程」的 deflate） ──────────────
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for i in 0..256u32 {
+        let mut c = i;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        table[i as usize] = c;
+    }
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c ^ 0xFFFF_FFFF
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    nbits: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        BitWriter {
+            out: Vec::new(),
+            acc: 0,
+            nbits: 0,
+        }
+    }
+    /// 按 LSB-first 写 n 位（deflate 的普通字段）。
+    fn put(&mut self, value: u32, n: u32) {
+        self.acc |= (value & ((1u32 << n) - 1)) << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    /// Huffman 码要按 MSB-first 进流，这里先反转。
+    fn put_code(&mut self, code: u32, n: u32) {
+        let mut rev = 0u32;
+        for i in 0..n {
+            rev |= ((code >> i) & 1) << (n - 1 - i);
+        }
+        self.put(rev, n);
+    }
+    fn flush(&mut self) {
+        if self.nbits > 0 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc = 0;
+            self.nbits = 0;
+        }
+    }
+}
+
+/// 固定 Huffman 的字节码（RFC 1951）。
+fn lit_code(sym: u32) -> (u32, u32) {
+    match sym {
+        0..=143 => (0b0011_0000 + sym, 8),
+        144..=255 => (0b1_1001_0000 + (sym - 144), 9),
+        256..=279 => (sym - 256, 7),
+        _ => (0b1100_0000 + (sym - 280), 8),
+    }
+}
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+
+fn emit_literal(bw: &mut BitWriter, sym: u32) {
+    let (code, n) = lit_code(sym);
+    bw.put_code(code, n);
+}
+
+/// 长度 3..=258、距离 1..=4 的匹配（固定 Huffman 下这四档距离码是 0..3，无额外位）。
+fn emit_match(bw: &mut BitWriter, len: usize, dist: usize) {
+    let l = len as u16;
+    let mut idx = 0usize;
+    for i in 0..29 {
+        if l >= LEN_BASE[i] {
+            idx = i;
+        }
+    }
+    let (code, n) = lit_code(257 + idx as u32);
+    bw.put_code(code, n);
+    let extra = LEN_EXTRA[idx] as u32;
+    if extra > 0 {
+        bw.put((l - LEN_BASE[idx]) as u32, extra);
+    }
+    bw.put_code((dist - 1) as u32, 5);
+}
+
+/// 只认两种距离的 LZ77：1（同一字节的游程）与 4（上一个像素，RGBA 四字节一循环）。
+///
+/// 为什么不是通用 LZ：这里只有纯色圆角条与透明像素，横向游程 + 上一像素
+/// 这两档就能压得很小；通用哈希表反而多一份出错的地方。
+fn deflate_lz(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.put(1, 1); // BFINAL
+    bw.put(1, 2); // BTYPE = 01（固定 Huffman）
+    let mut i = 0usize;
+    while i < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        for dist in [1usize, 4usize] {
+            if i < dist {
+                continue;
+            }
+            let mut l = 0usize;
+            while l < 258 && i + l < data.len() && data[i + l] == data[i + l - dist] {
+                l += 1;
+            }
+            if l > best_len {
+                best_len = l;
+                best_dist = dist;
+            }
+        }
+        if best_len >= 3 {
+            emit_match(&mut bw, best_len, best_dist);
+            i += best_len;
+        } else {
+            emit_literal(&mut bw, data[i] as u32);
+            i += 1;
+        }
+    }
+    emit_literal(&mut bw, 256); // end of block
+    bw.flush();
+    bw.out
+}
+
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut body = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(kind);
+    body.extend_from_slice(data);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+}
+
+fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> std::io::Result<()> {
+    let mut raw = Vec::with_capacity(h * (1 + w * 4));
+    for y in 0..h {
+        raw.push(0u8); // filter: None
+        raw.extend_from_slice(&rgba[y * w * 4..(y + 1) * w * 4]);
+    }
+    let mut z = Vec::new();
+    z.push(0x78);
+    z.push(0x01);
+    z.extend_from_slice(&deflate_lz(&raw));
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8bit RGBA
+    write_chunk(&mut png, b"IHDR", &ihdr);
+    write_chunk(&mut png, b"IDAT", &z);
+    write_chunk(&mut png, b"IEND", &[]);
+
+    let mut f = File::create(path)?;
+    f.write_all(&png)?;
+    Ok(())
+}
+
+fn rgba_from_cov(cov: &[u8], w: usize, h: usize, rgb: (u8, u8, u8)) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 4];
+    let max = (SS * SS) as u32;
+    for i in 0..w * h {
+        let a = (cov[i] as u32 * 255 + max / 2) / max;
+        out[i * 4] = rgb.0;
+        out[i * 4 + 1] = rgb.1;
+        out[i * 4 + 2] = rgb.2;
+        out[i * 4 + 3] = a as u8;
+    }
+    out
+}
+
+fn main() -> std::io::Result<()> {
+    let dir = env::args().nth(1).unwrap_or_else(|| "assets/boot".into());
+    let dir = Path::new(&dir);
+    fs::create_dir_all(dir)?;
+
+    // 品牌标是提交进仓库的源资产：从 assets/brand/aqua-mark.svg 导出。
+    // 这里只校验，不重新画，避免又退回旧的 Apple 轮廓。
+    let logo = dir.join("logo.png");
+    if !logo.is_file() {
+        eprintln!(
+            "错误：{} 不存在；应由 assets/brand/aqua-mark.svg 导出 1024×1024 PNG",
+            logo.display()
+        );
+        std::process::exit(1);
+    }
+
+    // ── 进度条：240×6，圆角 3 ───────────────────────────────────────────
+    let (bw_, bh) = (240usize, 6usize);
+    let mut bg_cov = vec![0u8; bw_ * bh];
+    rounded_rect_cov(&mut bg_cov, bw_, bh, 3.0);
+    write_png(
+        &dir.join("bar-bg.png"),
+        bw_,
+        bh,
+        &rgba_from_cov(&bg_cov, bw_, bh, (0x3A, 0x3A, 0x3C)),
+    )?;
+
+    let mut fill_cov = vec![0u8; bw_ * bh];
+    rounded_rect_cov(&mut fill_cov, bw_, bh, 3.0);
+    write_png(
+        &dir.join("bar-fill.png"),
+        bw_,
+        bh,
+        &rgba_from_cov(&fill_cov, bw_, bh, (0xFF, 0xFF, 0xFF)),
+    )?;
+
+    println!("kept {}/logo.png (brand mark)", dir.display());
+    println!("wrote {}/bar-bg.png ({}x{})", dir.display(), bw_, bh);
+    println!("wrote {}/bar-fill.png ({}x{})", dir.display(), bw_, bh);
+    Ok(())
+}

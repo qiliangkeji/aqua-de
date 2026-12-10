@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Aqua
+Description=Aqua DE boot splash: black + white Apple + progress bar
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/aqua
+ScriptFile=/usr/share/plymouth/themes/aqua/aqua.script

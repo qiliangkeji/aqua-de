@@ -1,0 +1,17 @@
+[package]
+name = "aqua-niri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# 只订阅 niri 的「输出 / 概览 / 键盘布局」三类状态，外加一个截屏命令。
+# 窗口管理（Windows/FocusWindow/CloseWindow）**故意不接**：窗口是外壳自己的，
+# 接进来就是两套状态。
+#
+# 这个 crate 在 Windows 上也能编（socket 那半边 cfg(unix) 掉），这样
+# `cargo test --workspace` 仍然在 Windows 上跑得动，协议解析的测试不用排
+# Linux 队列。
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

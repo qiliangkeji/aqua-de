@@ -1,0 +1,11 @@
+{
+  "product": "Aqua DE",
+  "patch": "compositor/aqua-decor.patch",
+  "sha256": "cd0c0542234736b02af7646b9ee9ba6644f932eba88e70edc567ed5093d6ceca",
+  "bytes": 71201,
+  "files": 16,
+  "insertions": 1090,
+  "deletions": 25,
+  "check": "pwsh -NoProfile -File tools/check_decor_patch.ps1",
+  "regenerate": "See compositor/README.md; regenerate with git diff --no-index, then rerun the check and update this manifest."
+}

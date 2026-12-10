@@ -1,0 +1,27 @@
+[package]
+name = "aqua-portal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Aqua DE 的原生 portal 后端（提供 Screenshot）"
+
+[[bin]]
+name = "aqua-portal"
+path = "src/main.rs"
+
+# 后端只跑在 Linux 会话里；Windows 上留一个空壳，保证 workspace 仍能编译。
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json = "1"
+zbus = { version = "5.18.0", default-features = false, features = ["tokio"] }
+# 权限表（按应用的允许/拒绝）与外壳共用同一份实现和同一个文件。
+aqua-bridge.workspace = true
+# Request.Close 要杀掉自己 spawn 的 grim / slurp；只用到 kill(2)。
+libc = "0.2"
+
+# 前端级探针（examples/portal_probe.rs）要 try_next() 消费信号流。
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+futures = { workspace = true }

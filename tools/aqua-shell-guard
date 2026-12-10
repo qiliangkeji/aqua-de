@@ -1,0 +1,97 @@
+#!/bin/sh
+# 外壳守护：崩了就拉起来，但不要 1 秒一次地刷屏 / 烧 CPU。
+#
+# 以前 config.kdl 里是 `while :; do aqua-shell --layer-shell; sleep 1; done`。
+# 外壳一启动就 panic 时，这条循环会**永远** 1 秒一次地重启：串口被刷满、CPU
+# 白烧，而且 stderr 直接进了 niri 的日志，`/tmp/aqua-shell.log` 一直是空的
+# （`/init` 里那条 `tail -F /tmp/aqua-shell.log` 等于没接上）。
+#
+# 这个脚本做四件事：
+#   1. stderr 追加到 /tmp/aqua-shell.log（`/init` 的 tail 才有东西可搬）；
+#   2. 指数退避 1 → 2 → 4 → 8 → 16 → 30 秒；
+#   3. 连续崩 5 次就放弃（不再重启），串口留一行原因，别无限刷；
+#   4. 正常退出（exit 0）不重启。
+#
+# 「锁着屏崩了，重启后还锁着」不归这里管：`App::launch` 会读
+# $XDG_RUNTIME_DIR/aqua-locked（见 `shell/aqua-shell/src/app.rs`）。
+#
+# 用法（niri 的 spawn-sh-at-startup 只调这一条）：
+#   /usr/local/bin/aqua-shell-guard
+# 手工排障时可以传参数，原样交给 aqua-shell：
+#   /usr/local/bin/aqua-shell-guard --layer-shell
+set -u
+
+BIN=${AQUA_SHELL_BIN:-/usr/local/bin/aqua-shell}
+LOG=${AQUA_SHELL_LOG:-/tmp/aqua-shell.log}
+MAX=${AQUA_SHELL_MAX_RESTARTS:-5}
+
+# 单实例锁：OOBE 的 relogin 会让 /init 起新 niri + 新 guard，而旧 guard
+# 可能还活着并准备把外壳拉进新会话。两个 guard 各起一扇外壳，桌面就会
+# 出现两条菜单栏（实测）。这里让后来的 guard 直接退出，只留
+# 最早那一个继续守护；旧 guard 退出后锁自然释放。
+LOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/aqua-shell-guard.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+    old=$(cat "$LOCK/pid" 2>/dev/null || true)
+    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+        echo "[guard $$] 已有 guard $old 在跑，退出" >>"$LOG" 2>/dev/null || true
+        exit 0
+    fi
+    rm -rf "$LOCK" 2>/dev/null || true
+    mkdir "$LOCK" 2>/dev/null || exit 0
+fi
+echo $$ >"$LOCK/pid" 2>/dev/null || true
+trap 'rm -rf "$LOCK" 2>/dev/null || true' EXIT INT TERM
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+: >>"$LOG" 2>/dev/null || LOG=/dev/null
+
+log() {
+    echo "[guard $(date '+%H:%M:%S' 2>/dev/null)] $*" >>"$LOG" 2>/dev/null
+    # 串口上只留「放弃」这类需要人看的一行；/dev/kmsg 不可写就算了。
+    if [ "${1:-}" = "GIVEUP" ] && [ -w /dev/kmsg ]; then
+        echo "aqua-shell-guard: $*" >/dev/kmsg 2>/dev/null || true
+    fi
+}
+
+tries=0
+# 退出登录重拉 niri 时，外壳会比输出配置早到；此时申请 ext-session-lock
+# 会撞上表面重建，合成器报 "Cannot destroy session lock while locked"。
+# 让第一次启动晚 2 秒，等 niri 把输出 / 锁协议都准备好。
+if [ "${AQUA_SHELL_START_DELAY:-0}" -gt 0 ] 2>/dev/null; then
+    log "首次启动延迟 ${AQUA_SHELL_START_DELAY}s"
+    sleep "$AQUA_SHELL_START_DELAY"
+fi
+while :; do
+    started=$(date +%s 2>/dev/null || echo 0)
+    "$BIN" "$@" 2>>"$LOG"
+    code=$?
+    ended=$(date +%s 2>/dev/null || echo 0)
+    ran=$((ended - started))
+
+    if [ "$code" -eq 0 ]; then
+        log "aqua-shell 正常退出（跑了 ${ran}s），不再拉起"
+        exit 0
+    fi
+
+    # 跑满 60 秒算「稳定过一次」：之后偶发一崩不该继承之前的计数
+    if [ "$ran" -ge 60 ]; then
+        tries=0
+    fi
+    tries=$((tries + 1))
+
+    if [ "$tries" -gt "$MAX" ]; then
+        log "GIVEUP 连续失败 $tries 次（最后一次 exit=$code，跑了 ${ran}s），停止重启；从 tty 手工跑 $BIN 排查"
+        exit 1
+    fi
+
+    case "$tries" in
+        1) delay=1 ;;
+        2) delay=2 ;;
+        3) delay=4 ;;
+        4) delay=8 ;;
+        5) delay=16 ;;
+        *) delay=30 ;;
+    esac
+    log "aqua-shell exit=$code 跑了 ${ran}s，${delay}s 后重启（第 $tries 次）"
+    sleep "$delay"
+done

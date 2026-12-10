@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "shell/aqua-theme",
+    "shell/aqua-ui",
+    "shell/aqua-shell",
+    "shell/aqua-niri",
+    "crates/aqua-layer",
+    "crates/aqua-services",
+    "crates/aqua-bridge",
+    "crates/aqua-mountd",
+    "crates/aqua-logind",
+    "crates/aqua-indexd",
+    "crates/aqua-portal",
+    "crates/aqua-uinject",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Aqua DE"]
+
+[workspace.dependencies]
+# 渲染器选 **vello-cpu（纯 CPU）而不是 wgpu**：目标机（Linux 桌面 / 云主机）
+# 没有 `/dev/dri`，Vulkan 起不来；而 `aqua-layer` 的 layer surface 上屏也只认
+# CPU 画出来的像素。切过来之后 `iced::Renderer` 就等于 `iced_vello_cpu::Renderer`，
+# 和 `aqua-layer::runtime::Element` 是同一个类型 —— 视图可以直接交给 layer surface。
+iced = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de", default-features = false, features = [
+    "vello-cpu",
+    "vello-cpu-multithreading",
+    "image",
+    "svg",
+    "canvas",
+    "advanced",
+    "highlighter",
+    "tokio",
+    "x11",
+    "wayland",
+] }
+aqua-theme = { path = "shell/aqua-theme" }
+aqua-ui = { path = "shell/aqua-ui" }
+aqua-services = { path = "crates/aqua-services" }
+aqua-bridge = { path = "crates/aqua-bridge" }
+
+# 服务层（W2）：从 Capsule 搬来的那套东西要的公共依赖，版本对齐 Capsule 的 workspace。
+anyhow = "1.0.104"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+futures = "0.3.31"
+chrono = "0.4.39"
+toml = "1.1.3"
+dirs = "6.0.0"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# 离线构建补丁：js-sys 0.3.103 把 wasm-bindgen 钉死在 =0.2.126，而 wgpu 30
+# 要求 ^0.2.127，两个约束无解（本机 registry 只有 0.3.103 的源码）。
+# 这份 vendor/js-sys 把 wasm-bindgen 放到 =0.2.130；js-sys 只在 wasm32 目标
+# 编译，桌面构建不会编它，只是让解析器能过。
+[patch.crates-io]
+js-sys = { path = "vendor/js-sys" }
+web-sys = { path = "vendor/web-sys" }
+wasm-bindgen-futures = { path = "vendor/wasm-bindgen-futures" }

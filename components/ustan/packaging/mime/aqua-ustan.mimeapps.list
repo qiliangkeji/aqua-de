@@ -1,0 +1,51 @@
+# Aqua DE 的系统级默认关联：软件包交给内置安装器 ustan。
+#
+# 装到 /etc/xdg/mimeapps.list。优先级低于用户的 ~/.config/mimeapps.list，
+# 所以「设置 → 默认应用」里改过的选择不会被这份文件盖回去；这里只负责
+# 首次开机时双击 .deb / .rpm / AppImage / snap / exe / msi / jar 有应用接手。
+#
+# 只接管「安装器该管」的类型：zip/tar/7z 这些仍归归档器，ustan 只出现在
+# 「打开方式」的候选里（见 [Added Associations]）。
+
+[Default Applications]
+application/vnd.debian.binary-package=io.github.tarilka0gg.Ustan.desktop
+application/x-deb=io.github.tarilka0gg.Ustan.desktop
+application/x-rpm=io.github.tarilka0gg.Ustan.desktop
+application/vnd.appimage=io.github.tarilka0gg.Ustan.desktop
+application/x-appimage=io.github.tarilka0gg.Ustan.desktop
+application/x-iso9660-appimage=io.github.tarilka0gg.Ustan.desktop
+application/vnd.snap=io.github.tarilka0gg.Ustan.desktop
+application/vnd.flatpak=io.github.tarilka0gg.Ustan.desktop
+application/vnd.flatpak.ref=io.github.tarilka0gg.Ustan.desktop
+application/vnd.flatpak.repo=io.github.tarilka0gg.Ustan.desktop
+application/vnd.microsoft.portable-executable=io.github.tarilka0gg.Ustan.desktop
+application/x-msdownload=io.github.tarilka0gg.Ustan.desktop
+application/x-dosexec=io.github.tarilka0gg.Ustan.desktop
+application/x-ms-dos-executable=io.github.tarilka0gg.Ustan.desktop
+application/x-msi=io.github.tarilka0gg.Ustan.desktop
+application/java-archive=io.github.tarilka0gg.Ustan.desktop
+
+[Added Associations]
+application/vnd.debian.binary-package=io.github.tarilka0gg.Ustan.desktop;
+application/x-deb=io.github.tarilka0gg.Ustan.desktop;
+application/x-rpm=io.github.tarilka0gg.Ustan.desktop;
+application/vnd.appimage=io.github.tarilka0gg.Ustan.desktop;
+application/x-appimage=io.github.tarilka0gg.Ustan.desktop;
+application/x-iso9660-appimage=io.github.tarilka0gg.Ustan.desktop;
+application/vnd.snap=io.github.tarilka0gg.Ustan.desktop;
+application/vnd.flatpak=io.github.tarilka0gg.Ustan.desktop;
+application/vnd.flatpak.ref=io.github.tarilka0gg.Ustan.desktop;
+application/vnd.flatpak.repo=io.github.tarilka0gg.Ustan.desktop;
+application/vnd.microsoft.portable-executable=io.github.tarilka0gg.Ustan.desktop;
+application/x-msdownload=io.github.tarilka0gg.Ustan.desktop;
+application/x-dosexec=io.github.tarilka0gg.Ustan.desktop;
+application/x-ms-dos-executable=io.github.tarilka0gg.Ustan.desktop;
+application/x-msi=io.github.tarilka0gg.Ustan.desktop;
+application/java-archive=io.github.tarilka0gg.Ustan.desktop;
+application/zip=io.github.tarilka0gg.Ustan.desktop;
+application/x-tar=io.github.tarilka0gg.Ustan.desktop;
+application/x-compressed-tar=io.github.tarilka0gg.Ustan.desktop;
+application/x-xz-compressed-tar=io.github.tarilka0gg.Ustan.desktop;
+application/x-zstd-compressed-tar=io.github.tarilka0gg.Ustan.desktop;
+application/x-bzip2-compressed-tar=io.github.tarilka0gg.Ustan.desktop;
+application/x-7z-compressed=io.github.tarilka0gg.Ustan.desktop;

@@ -1,0 +1,15 @@
+[package]
+name = "aqua-uinject"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Aqua DE 验收用的 uinput 内核输入注入"
+
+[[bin]]
+name = "aqua-uinject"
+path = "src/main.rs"
+
+[lib]
+name = "aqua_uinject"
+path = "src/lib.rs"

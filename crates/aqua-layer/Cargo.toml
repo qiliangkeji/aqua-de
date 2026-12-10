@@ -1,0 +1,41 @@
+[package]
+name = "aqua-layer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "layer-shell 多表面后端：把 Aqua DE 的每个外壳表面挂到 wayland 的 layer 上"
+
+# ── 纯逻辑部分 ──────────────────────────────────────────────
+# spec / lifecycle / input_region / frame_clock / renderer / event / runtime
+# 不依赖 wayland 协议，所以在 Windows 上也能编译与单测；真正的协议胶水只在 Linux 上。
+[dependencies]
+iced_core = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de" }
+iced_futures = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de" }
+iced_runtime = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de" }
+iced_graphics = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de", features = ["fira-sans"] }
+# 关掉默认的 x11 / wayland（那套走 softbuffer 开窗），这里只用它的离屏截图
+iced_vello_cpu = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de", default-features = false, features = ["multithreading"] }
+# 直接持有 RenderContext / Resources：每帧复用同一块光栅目标，别再 new 一遍
+vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline"] }
+# 只为 `block_on`：Headless::new 是 async 的，CPU 后端其实立刻返回
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+smithay-client-toolkit = "0.19"
+# `LayerHost::wait` 用 poll(2) 等事件（外壳要「边等事件边走秒」）
+libc = "0.2"
+
+[dev-dependencies]
+# 测试里要用真的 widget（button / container / text）走一遍渲染
+# `image` 只为回归测试：坏图连画两帧不能 panic（见 tests/iced_render.rs）
+iced_widget = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de", features = ["image"] }
+iced_renderer = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de", features = ["vello-cpu"] }
+# `iced_renderer/vello-cpu` 只把 `iced_vello_cpu` 拉进来，不带它的 x11/wayland
+# 特性；softbuffer 在两者都没有时会直接编不过（E0392 / 非穷尽 match）。
+# 这里显式打开两个后端（都是 dlopen，构建机不需要开发头文件）。
+iced_vello_cpu = { git = "https://github.com/qiliangkeji/iced-master", branch = "aqua-de", features = ["x11", "wayland"] }
+# 只给 examples/dark_wallpaper.rs 用：读浅色壁纸、写深色版
+image = { version = "0.25", default-features = false, features = ["png"] }

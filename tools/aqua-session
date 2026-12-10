@@ -1,0 +1,144 @@
+#!/bin/sh
+# 会话入口：niri 的 `spawn-sh-at-startup` 只调这一条。
+#
+# 两种模式，读 /run/aqua/session-mode（`/init` 在起 niri 前写好）：
+#
+#   oobe 首次开机向导。向导本身是 `aqua-shell --oobe`，正常结束时它写
+#        /run/aqua/oobe.env + /run/aqua/account.env，然后请求整会话 relogin
+#        （niri 退出，/init 落账户、再 exec /init），所以正常路径走不到下面的
+#        重试；能走回来只有一种情况——向导崩了或没能交棒，这时**再拉一次**，
+#        绝不回落桌面：账户与密码由向导负责，放行等于给用户一个没密码的账户。
+#   normal 桌面外壳（守护 + 退避重启）。
+#
+# 为什么不让 config.kdl 直接写两条 spawn：niri 不支持条件启动，
+# 而 `exec /init`（退出登录重拉）用的是同一份 config.kdl。
+set -u
+
+MODE=$(cat /run/aqua/session-mode 2>/dev/null || echo normal)
+LOG=${AQUA_SHELL_LOG:-/tmp/aqua-shell.log}
+
+log() {
+    echo "[session $(date '+%H:%M:%S' 2>/dev/null)] $*" >>"$LOG" 2>/dev/null || true
+}
+
+# 中文输入法：fcitx5 由 tools/rootfs-ime.sh 装进镜像。没有引擎时静默跳过，
+# 不让缺包把整个桌面会话拖死。GUI 应用由外壳 Spawn，会继承这里的变量。
+if [ -x /usr/bin/fcitx5 ]; then
+    export GTK_IM_MODULE=fcitx
+    export QT_IM_MODULE=fcitx
+    export SDL_IM_MODULE=fcitx
+    export XMODIFIERS=@im=fcitx
+    # /home/aqua 是 tmpfs，镜像里预置的 profile 不会留到启动后；
+    # 没有用户配置时写一份「键盘 US + 拼音，拼音默认」，否则 fcitx5
+    # 只启用 keyboard-us，装了拼音也打不了中文。
+    PROFILE="$HOME/.config/fcitx5/profile"
+    if [ ! -f "$PROFILE" ]; then
+        mkdir -p "$HOME/.config/fcitx5" 2>/dev/null
+        cat >"$PROFILE" 2>/dev/null <<'EOF'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=pinyin
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=pinyin
+Layout=
+
+[GroupOrder]
+0=Default
+EOF
+    fi
+    mkdir -p "$HOME/.local/share/fcitx5/pinyin" 2>/dev/null
+    /usr/bin/fcitx5 -d --replace >>"$LOG" 2>&1 &
+    log "已启动 fcitx5（GTK/Qt/SDL_IM_MODULE=fcitx）"
+fi
+
+# 登录项（22）：niri 起来 3 秒后按 XDG autostart 目录启动。
+# 规则必须和外壳 `autostart.rs` 一致：
+#   - ~/.config/autostart 的同名文件覆盖 /etc/xdg/autostart；
+#   - 只认 Hidden=true（大小写不敏感），NoDisplay 的也不启动；
+#   - Exec 里的 %f/%U 等字段码去掉（没有文件参数可传）。
+# 失败只写日志，不影响桌面。
+launch_autostart() {
+    sleep 3
+    state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/aqua"
+    mkdir -p "$state_dir" 2>/dev/null || true
+    autostart_log="$state_dir/autostart.log"
+    aqua_seen=""
+    for dir in "$HOME/.config/autostart" /etc/xdg/autostart; do
+        [ -d "$dir" ] || continue
+        for file in "$dir"/*.desktop; do
+            [ -e "$file" ] || continue
+            id=${file##*/}
+            case " $aqua_seen " in *" $id "*) continue ;; esac
+            aqua_seen="$aqua_seen $id"
+            if grep -qi '^Hidden=true' "$file" 2>/dev/null; then
+                log "autostart 跳过 $id（Hidden=true）"
+                continue
+            fi
+            if grep -qi '^NoDisplay=true' "$file" 2>/dev/null; then
+                continue
+            fi
+            exec_line=$(sed -n '/^\[Desktop Entry\]/,/^\[/p' "$file" 2>/dev/null \
+                | sed -n 's/^Exec=//p' | head -n 1)
+            [ -n "$exec_line" ] || continue
+            cmd=$(printf '%s' "$exec_line" | sed 's/%[a-zA-Z]//g')
+            echo "[autostart $(date '+%H:%M:%S' 2>/dev/null)] $id -> $cmd" >>"$autostart_log" 2>/dev/null || true
+            ( cd "$HOME" 2>/dev/null || cd /; sh -c "$cmd" >>"$autostart_log" 2>&1 ) &
+        done
+    done
+}
+
+case "$MODE" in
+  oobe)
+    # 向导是普通窗口，万一被合成器/关闭请求弄退（此前用户实测按 Mod+Q 能退），
+    # 只要没写 oobe-done 就再拉一次。**没有「回落桌面」这条兜底**：账户与密码
+    # 现在由向导负责，放行就等于把用户放进一个没有密码的默认账户。
+    # 连续失败只加退避（封顶 30 秒），不让闪屏变成死循环。
+    attempt=0
+    while [ ! -e /run/aqua/oobe-done ]; do
+      attempt=$((attempt + 1))
+      log "mode=oobe：起首次开机向导（第 $attempt 次）"
+      /usr/local/bin/aqua-shell --oobe
+      rc=$?
+      if [ -e /run/aqua/oobe-done ]; then
+        log "向导已完成（rc=$rc），交棒桌面"
+        break
+      fi
+      log "向导退出 rc=$rc 且没写 oobe-done，稍后重试"
+      delay=$((attempt * 5))
+      [ "$delay" -gt 30 ] && delay=30
+      sleep "$delay"
+    done
+    # 走到这里说明 oobe-done 出现了，但**本进程的环境还是老身份**：向导改名后
+    # 是 /init 落的账户，这一份 aqua-session 是改名之前起来的，USER/HOME 仍指
+    # 向旧家目录（镜像里 /home/<旧名> 的 .config 属主是构建期的 root）。带着这
+    # 份环境进桌面，所有要写配置的应用都建不了目录，Chrome 会直接静默退出——
+    # 用户看到的就是「点了没反应」。所以这里只做交棒：写 relogin 标记，请 /init
+    # 用新身份重拉整条会话链。
+    # 注意比较的是**环境变量**（/init 在改名之前 export 的 USER/HOME），不是
+    # `id -un`：后者查的是 passwd，改名后立刻就是新名字，看不出这份环境是旧的。
+    cur_user=${USER:-}
+    cur_home=${HOME:-}
+    pw_user=$(getent passwd 1000 2>/dev/null | cut -d: -f1)
+    pw_home=$(getent passwd 1000 2>/dev/null | cut -d: -f6)
+    if [ -n "$pw_user" ] && { [ "$pw_user" != "$cur_user" ] || [ "$pw_home" != "$cur_home" ]; }; then
+        log "身份已变（$cur_user/$cur_home → $pw_user/$pw_home），不在旧环境里起桌面，交回 /init"
+        : > "/run/user/1000/aqua-relogin" 2>/dev/null || true
+        # niri 得先退，/init 才会走到 relogin 那一段；退不掉也不阻塞（标记已经
+        # 写了，等合成器自己退出即可）。
+        command -v niri >/dev/null 2>&1 && niri msg action quit >/dev/null 2>&1 || true
+        exit 0
+    fi
+    ;;
+  *)
+    log "mode=$MODE：起桌面外壳"
+    launch_autostart &
+    ;;
+esac
+
+exec /usr/local/bin/aqua-shell-guard --layer-shell

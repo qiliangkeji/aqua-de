@@ -1,0 +1,1137 @@
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# 任何 echo 之前先把诊断输出从 tty0 移走。否则 GRUB 之后、Plymouth 之前，
+# 左上角会留下一小段 "account: ..." / "home: ..." 文本，看起来像开机动画
+# 没有铺满。有状态盘时（诊断日志本身也跟着盘走）写 /var/log/aqua-init.log，
+# 不占屏幕。
+if [ -c /dev/ttyS0 ]; then
+  exec >>/dev/ttyS0 2>&1
+elif [ -r /run/aqua/storage ] \
+     && [ "$(cat /run/aqua/storage 2>/dev/null)" = persistent ]; then
+  exec >>/var/log/aqua-init.log 2>&1
+elif [ -c /dev/console ]; then
+  exec >>/dev/console 2>&1
+fi
+# 退出登录重拉时给外壳 2 秒，等 niri 输出配置稳定后再申请 ext-session-lock。
+export AQUA_SHELL_START_DELAY=2
+
+# 账户由首次开机向导创建 / 改名，所以用户名和家目录**每次都从 passwd 取**，
+# 不能写死 aqua：向导把 aqua 改名并搬完状态盘上的家目录后，relogin 的
+# `exec /init` 要按新身份重新拉起整条会话链（/run/user/<uid>、setpriv、
+# XDG_CONFIG_HOME、fcitx5 profile……）。
+AQUA_UID=1000
+AQUA_GID=1000
+AQUA_USER=aqua
+AQUA_HOME=$(printf '%s' '/home/aqua')
+_entry=$(getent passwd 1000 2>/dev/null | head -n 1)
+if [ -n "$_entry" ]; then
+  AQUA_USER=$(printf '%s' "$_entry" | cut -d: -f1)
+  AQUA_UID=$(printf '%s' "$_entry" | cut -d: -f3)
+  AQUA_GID=$(printf '%s' "$_entry" | cut -d: -f4)
+  AQUA_HOME=$(printf '%s' "$_entry" | cut -d: -f6)
+fi
+echo "account: user=$AQUA_USER uid=$AQUA_UID gid=$AQUA_GID home=$AQUA_HOME"
+export USER="$AQUA_USER" LOGNAME="$AQUA_USER" HOME="$AQUA_HOME"
+
+# 存储形态：第一段 init（initramfs）已经挂好状态盘并写好这个标记。
+# persistent = overlay 上层在盘上，/etc、/var、/opt、已装软件与 /home 都持久；
+# volatile  = 没有状态盘，整棵根跑在内存盘里，重启还原。
+AQUA_STORAGE=$(cat /run/aqua/storage 2>/dev/null || echo volatile)
+[ "$AQUA_STORAGE" = persistent ] || AQUA_STORAGE=volatile
+# 状态盘上的 Aqua 数据根：老状态盘是 /state，普通数据盘是
+# /state/.aqua-state（第一段 init 探测后写在这里）。只接受 /state 下的路径。
+AQUA_STATE_BASE=$(cat /run/aqua/state-base 2>/dev/null || true)
+case "$AQUA_STATE_BASE" in
+  /state|/state/*) ;;
+  *) AQUA_STATE_BASE=/state ;;
+esac
+
+# ── 家目录 ───────────────────────────────────────────────────────────────────
+# 状态盘（第一段 init 挂好并 bind 到 /state，数据根见 /run/aqua/state-base）
+# 上的 home/<用户> 才是家目录；
+# 没有状态盘就铺一层 tmpfs（1 GB 上限）。
+#
+# 每次 /init 都跑一遍（relogin 也在内）：向导改了用户名以后，新会话必须把
+# /home/<新名字> 挂上，否则整条会话链的 HOME 是空的。已经挂过就跳过，绝不叠
+# 第二层 bind（那会让 /proc/mounts 越滚越长）。
+aqua_setup_home() {
+  mkdir -p "$AQUA_HOME"
+  if mountpoint -q "$AQUA_HOME" 2>/dev/null; then
+    # relogin 常见：上一次 /init 已经挂好了。别叠第二层，也别再 chown -R 一遍
+    # （大文件多的时候那一下能卡好几秒）。
+    echo "home: $AQUA_HOME 已挂载，跳过"
+    return 0
+  fi
+  if [ "$AQUA_STORAGE" = persistent ] && mountpoint -q /state 2>/dev/null; then
+    mkdir -p "$AQUA_STATE_BASE/home/$AQUA_USER"
+    if mount --bind "$AQUA_STATE_BASE/home/$AQUA_USER" "$AQUA_HOME" 2>/dev/null; then
+      echo "home: 状态盘 $AQUA_STATE_BASE/home/$AQUA_USER → $AQUA_HOME"
+    else
+      echo "!!! 状态盘 bind 到 $AQUA_HOME 失败，家目录留在 overlay 上"
+    fi
+  else
+    mount -t tmpfs -o mode=0755,size=1024m tmpfs "$AQUA_HOME" 2>/dev/null
+    echo "home: 内存盘（没有可用 ext4 数据盘；本次是显式 RAM/off 会话，重启会还原）"
+  fi
+  mkdir -p "$AQUA_HOME/Desktop" "$AQUA_HOME/Documents" "$AQUA_HOME/Downloads" \
+    "$AQUA_HOME/Music" "$AQUA_HOME/Pictures" "$AQUA_HOME/Pictures/Screenshots" \
+    "$AQUA_HOME/Videos" "$AQUA_HOME/Public" "$AQUA_HOME/Templates" \
+    "$AQUA_HOME/.cache" "$AQUA_HOME/.local/share" "$AQUA_HOME/.config"
+  chown -R "$AQUA_UID:$AQUA_GID" "$AQUA_HOME" 2>/dev/null
+}
+# 首次启动与每次 relogin 都要挂上家目录（改名后新名字得立刻有 HOME）。
+aqua_setup_home
+AQUA_OOBE_FILE=/etc/default/aqua-oobe
+if [ -r "$AQUA_OOBE_FILE" ]; then
+  _oobe_tz=$(sed -n 's/^TZ=//p' "$AQUA_OOBE_FILE" | head -n 1)
+  _oobe_lang=$(sed -n 's/^LANG=//p' "$AQUA_OOBE_FILE" | head -n 1)
+  _oobe_language=$(sed -n 's/^LANGUAGE=//p' "$AQUA_OOBE_FILE" | head -n 1)
+  if [ -n "$_oobe_tz" ] && [ -e "/usr/share/zoneinfo/$_oobe_tz" ]; then
+    AQUA_TZ=$_oobe_tz
+  fi
+  [ -n "$_oobe_lang" ] && AQUA_LANG=$_oobe_lang
+  [ -n "$_oobe_language" ] && AQUA_LANGUAGE=$_oobe_language
+fi
+export TZ="${AQUA_TZ:-Asia/Shanghai}"
+# 系统基础配置（P0 补）：语言默认简体中文。rootfs 里由 tools/rootfs-boot.sh
+# 生成 zh_CN.UTF-8；万一这版镜像没带上，就退回 C.UTF-8，不能让外壳起不来。
+export LANGUAGE="${AQUA_LANGUAGE:-zh_CN:zh}"
+export LANG="${AQUA_LANG:-zh_CN.UTF-8}"
+if ! locale -a 2>/dev/null | grep -qi "^$(printf '%s' "${LANG%%[.@]*}" | tr 'A-Z' 'a-z')\\.utf8$"; then
+  export LANG=C.UTF-8
+  echo "!!! 没有 ${AQUA_LANG:-zh_CN.UTF-8}，LANG 退回 C.UTF-8"
+fi
+if [ -e "/usr/share/zoneinfo/$TZ" ]; then
+  ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime 2>/dev/null || true
+else
+  echo "!!! 时区 $TZ 不存在，保持 /etc/localtime 原样"
+fi
+# P0：开机动画的阶段进度。AQUA_SPLASH 在首次启动段里置 1；退出登录重拉时
+# 不会再起 Plymouth（那一段在 /run/aqua-setup-done 下面就跳过了），这里是空操作。
+AQUA_SPLASH=0
+aqua_progress() {
+  [ "${AQUA_SPLASH:-0}" = 1 ] || return 0
+  /usr/bin/plymouth system-update --progress="$1" >>/var/log/plymouth.log 2>&1 || true
+  /usr/bin/plymouth update --status="AQUA $1" >>/var/log/plymouth.log 2>&1 || true
+}
+# 第一次启动做完整系统初始化；退出登录后 `exec /init` 只重拉图形会话。
+# 不能用环境变量判断：`exec` 前的变量不一定还在；/run 是 tmpfs，重启自然清掉。
+if [ ! -e /run/aqua-setup-done ]; then
+mkdir -p /proc /sys /dev /dev/pts /dev/shm /run /tmp /var/log /root /run/user/$AQUA_UID $AQUA_HOME
+chmod 1777 /tmp
+# 家目录已经在上面挂好（状态盘 bind 或 tmpfs），这里不再重复处理。
+# /proc /sys /dev /dev/pts /dev/shm 现在由第一段 init（initramfs 里的
+# _init_mount_root）挂好并 move 进新根。这里只在**缺失**时补挂：以前无条件
+# 重挂，每次 `exec /init`（relogin、失败重试）都会再叠一层 proc/devtmpfs，
+# /proc/mounts 越滚越长，卸载和 df 都会看到重复项。
+mountpoint -q /proc  || mount -t proc proc /proc 2>/dev/null
+mountpoint -q /sys   || mount -t sysfs sys /sys 2>/dev/null
+mountpoint -q /dev   || mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm
+mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts 2>/dev/null
+# /dev/ttyS0、/dev/console、/dev/kmsg 保持 udev 的默认权限：init 是 root，
+# 重定向到串口不需要 666；普通应用不该能写控制台/读内核日志（27.3）。
+mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm 2>/dev/null
+# /etc 跟着状态盘持久，所以主机名重启后还在；没有就退回 aqua-de。
+if [ -s /etc/hostname ]; then
+  hostname "$(cat /etc/hostname)" 2>/dev/null
+else
+  hostname aqua-de 2>/dev/null
+fi
+# 串口留证：这四样就是「系统基础配置」的可核对结果（locale 可能在上面已退回 C.UTF-8）。
+echo "基础配置: host=$(hostname 2>/dev/null) TZ=$TZ LANG=$LANG"
+echo "=== AQUA ON NIRI INIT $(date -u 2>/dev/null) ==="
+for m in drm vmwgfx evdev atkbd psmouse hid-generic usbhid uinput; do modprobe "$m" 2>/dev/null; done
+# P0：这里原有 `sleep 2`，是 modprobe 之后、udevd 之前的
+# 纯干等——udevd + trigger + settle 本来就会等设备。删掉后 Plymouth 能在 /init
+# 开始约 0.5 秒出现。
+/lib/systemd/systemd-udevd --daemon 2>&1
+
+mkdir -p /run/plymouth
+: > /var/log/plymouth.log
+# 排障入口（isolinux 的 aqua-verbose）在内核命令行带 aqua.nosplash：不起动画，
+# 让 loglevel=7 的日志留在屏幕上。正常启动没有这个参数。
+AQUA_NO_SPLASH=0
+grep -qw 'aqua.nosplash' /proc/cmdline 2>/dev/null && AQUA_NO_SPLASH=1
+if [ "${AQUA_BOOT_SPLASH:-1}" = 1 ] && [ "${AQUA_NO_SPLASH:-0}" = 0 ] \
+   && [ -x /usr/sbin/plymouthd ]; then
+  # P0 补丁：先清掉 tty0 上残留的 ISOLINUX 文本。
+  # 内核带 quiet 时一条日志都不打，VT 会一直保留装载器的 "ISOLINUX 6.04 ... et al"
+  # 和光标，看起来像卡死；而且交棒时 plymouth 退出会把这块旧文本重新刷出来闪一下。
+  # 这里清成空白（同主色 #000），两处观感问题一起消掉。
+  printf '\033[H\033[2J' >/dev/tty0 2>/dev/null || true
+  # vmwgfx 的 /dev/dri/card0 由 devtmpfs 在 modprobe 后建好；再等最多 5 秒，
+  # 免得 Plymouth 在没设备时退回 text 主题（那会整屏白字）。
+  for _ in $(seq 1 50); do [ -e /dev/dri/card0 ] && break; sleep 0.1; done
+  /usr/sbin/plymouthd --mode=boot --attach-to-session \
+      --pid-file=/run/plymouth/pid \
+      --kernel-command-line="$(cat /proc/cmdline)" \
+      >>/var/log/plymouth.log 2>&1 || true
+  for _ in $(seq 1 20); do /usr/bin/plymouth --ping >/dev/null 2>&1 && break; sleep 0.05; done
+  if /usr/bin/plymouth --ping >/dev/null 2>&1; then
+    /usr/bin/plymouth show-splash >>/var/log/plymouth.log 2>&1 || true
+    AQUA_SPLASH=1
+  else
+    # 动画起不来绝不能卡住启动：后面照常走，只是屏幕上没有 logo。
+    echo "!!! plymouth 没起来（动画跳过，启动继续）"
+  fi
+fi
+aqua_progress 10
+# 串口留一份 Plymouth 日志：script 主题的解析错误是 ply_error 直写 stderr，
+# 不转发到串口的话，主题写错在宿主机上只能看到黑屏，分不清是脚本错还是设备问题。
+if [ -s /var/log/plymouth.log ]; then
+  echo "--- plymouth.log (head) ---"
+  sed -n '1,40p' /var/log/plymouth.log
+  echo "--- plymouth.log (end) ---"
+fi
+udevadm trigger --action=add 2>&1
+udevadm settle --timeout=15 2>&1
+if [ "$AQUA_STORAGE" = persistent ] && ! mountpoint -q /state 2>/dev/null; then
+  echo "!!! 第一段 init 说有状态盘，但 /state 没挂上，按内存盘处理"
+  AQUA_STORAGE=volatile
+fi
+mkdir -p /run/aqua
+printf '%s\n' "$AQUA_STORAGE" > /run/aqua/storage 2>/dev/null || true
+chmod 0644 /run/aqua/storage 2>/dev/null || true
+echo "storage: $AQUA_STORAGE（/run/aqua/storage）"
+
+# ── 旧状态盘的系统级持久目录（缺口 1.2）──────────────────────────────
+# 新模型里 overlay 上层就在状态盘上，/etc、/var 本身已经持久，这一段**只为
+# 兼容旧盘**：Live 时代 Wi-Fi 密码、蓝牙配对密钥、打印机队列和账户文件是
+# bind 到盘上 .aqua-system/ 的，旧盘用户的这些数据现在就在这些目录里。不
+# 继续 bind 的话，他们重启后会「Wi-Fi 要重连、密码要重设」。
+#
+# 第一次启动时先把 rootfs 里的出厂内容抄进持久目录，否则一 bind 上去，
+# 出厂配置（例如 CUPS 的自签证书目录）会“凭空消失”。
+AQUA_PERSIST_LIST=/run/aqua/persist
+: > "$AQUA_PERSIST_LIST" 2>/dev/null || true
+
+aqua_persist_dir() {
+  # $1 = 持久目录名（.aqua-system/<name>），$2 = 系统里的绝对路径
+  name=$1
+  target=$2
+  src="$AQUA_HOME/.aqua-system/$name"
+  mkdir -p "$src" "$target" 2>/dev/null || return 0
+  if [ -z "$(ls -A "$src" 2>/dev/null)" ] && [ -n "$(ls -A "$target" 2>/dev/null)" ]; then
+    cp -a "$target/." "$src/" 2>/dev/null || true
+  fi
+  if mount --bind "$src" "$target" 2>>/var/log/aqua-persist.log; then
+    printf '%s\n' "$target" >> "$AQUA_PERSIST_LIST"
+    echo "persist: $target -> $src"
+  else
+    echo "!!! 绑定 $target 失败（见 /var/log/aqua-persist.log）"
+  fi
+}
+
+# 单文件持久化：账户密码、发行版信息这类不能整目录搬的东西。
+# $1 = 名字，$2 = 系统文件路径（不存在就跳过，别造一个空 shadow 出来）。
+aqua_persist_file() {
+  name=$1
+  target=$2
+  src="$AQUA_HOME/.aqua-system/$name"
+  [ -e "$target" ] || return 0
+  mkdir -p "$AQUA_HOME/.aqua-system" 2>/dev/null || return 0
+  if [ ! -e "$src" ]; then
+    cp -a "$target" "$src" 2>/dev/null || return 0
+  fi
+  if mount --bind "$src" "$target" 2>>/var/log/aqua-persist.log; then
+    printf '%s\n' "$target" >> "$AQUA_PERSIST_LIST"
+    echo "persist(file): $target -> $src"
+  else
+    echo "!!! 绑定文件 $target 失败（见 /var/log/aqua-persist.log）"
+  fi
+}
+
+if [ "$AQUA_STORAGE" = persistent ] && mountpoint -q /state 2>/dev/null; then
+  mkdir -p "$AQUA_HOME/.aqua-system"
+  chown "$AQUA_UID:$AQUA_GID" "$AQUA_HOME/.aqua-system" 2>/dev/null || true
+  # 保存过的 Wi-Fi / VPN / 有线连接的 profile
+  aqua_persist_dir network /etc/NetworkManager/system-connections
+  # 蓝牙配对密钥（键盘、耳机重连靠它）
+  aqua_persist_dir bluetooth /var/lib/bluetooth
+  # 打印机队列、驱动与已接受的证书
+  aqua_persist_dir cups /etc/cups
+  aqua_persist_dir cups-cache /var/cache/cups
+  # 音量与静音状态
+  aqua_persist_dir alsa /var/lib/alsa
+  # 系统账户与密码：向导改名 / 设过的密码重启后还要在。
+  # 只搬文件本身，不动 /etc 目录；pam 读的就是这些文件。
+  aqua_persist_file shadow /etc/shadow
+  aqua_persist_file passwd /etc/passwd
+  aqua_persist_file group /etc/group
+  aqua_persist_file gshadow /etc/gshadow
+  # 软件包状态：装过的东西重启不用重装（apt 的列表与已下载的包）。
+  aqua_persist_dir apt-lists /var/lib/apt/lists
+  aqua_persist_dir apt-cache /var/cache/apt/archives
+fi
+chmod 0644 "$AQUA_PERSIST_LIST" 2>/dev/null || true
+
+# ── 向导选择的持久化──────────────────────────
+# 向导交棒时由本脚本（下面的 relogin 段）写状态文件：`/etc/aqua-oobe.state`
+# （跟着状态盘持久）和 `~/.config/aqua/oobe.state`。这里在起 niri 之前读回来，
+# 把时区/语言/键盘三样重新落一遍并补 oobe-done，让下面 session-mode 直接进
+# 桌面（不再每次开机都问一遍）。两个文件都没有就是第一次开机：进向导。
+aqua_apply_oobe_state() {
+  st_tz=$(sed -n 's/^TZ=//p' "$1" 2>/dev/null | head -n 1)
+  st_lang=$(sed -n 's/^LANG=//p' "$1" 2>/dev/null | head -n 1)
+  st_language=$(sed -n 's/^LANGUAGE=//p' "$1" 2>/dev/null | head -n 1)
+  st_xkb=$(sed -n 's/^XKB=//p' "$1" 2>/dev/null | head -n 1)
+  st_display=$(sed -n 's/^DISPLAY=//p' "$1" 2>/dev/null | head -n 1)
+  if [ -n "$st_display" ] \
+     && printf '%s' "$st_display" | grep -Eq '^[^:,]{1,64}$'; then
+    if command -v usermod >/dev/null 2>&1; then
+      usermod -c "$st_display" "$AQUA_USER" 2>/dev/null || true
+    fi
+    mkdir -p /etc/aqua 2>/dev/null
+    printf 'LOGIN=%s\nDISPLAY=%s\nHOME=%s\n' \
+      "$AQUA_USER" "$st_display" "$AQUA_HOME" > /etc/aqua-account 2>/dev/null
+  fi
+  if [ -n "$st_tz" ] && [ -e "/usr/share/zoneinfo/$st_tz" ]; then
+    export TZ="$st_tz"
+    ln -sf "/usr/share/zoneinfo/$st_tz" /etc/localtime 2>/dev/null || true
+  fi
+  # 语言不再只认中英：OOBE 支持 zh/en/ja/de/fr/es，这里按 locale 形状校验，
+  # 防止把用户可写文件里的任意字符串塞进环境变量。
+  if printf '%s' "$st_lang" | grep -Eq '^[a-z]{2,3}_[A-Z]{2}\.UTF-8$'; then
+    export LANG="$st_lang"
+    if printf '%s' "$st_language" | grep -Eq '^[A-Za-z_@.]+$'; then
+      export LANGUAGE="$st_language"
+    fi
+  fi
+  # xkb 布局名必须是 [a-z0-9-]，不能带引号/分号——这里会进 sed 与 KDL。
+  if printf '%s' "$st_xkb" | grep -Eq '^[a-z][a-z0-9_-]*$'; then
+    sed -i "s/^\( *\)layout \"[a-z][a-z0-9_-]*\"\(.*\)$/\1layout \"$st_xkb\"\2/" /etc/niri/config.kdl 2>/dev/null
+    sed -i "s/^\( *\)XKBLAYOUT=.*/\1XKBLAYOUT=\"$st_xkb\"/" /etc/default/keyboard 2>/dev/null
+  fi
+  echo "state: 从 $1 恢复 TZ=$TZ LANG=$LANG XKB=${st_xkb:-us}"
+}
+STATE_FILE=""
+# 必须同时有账户标记 `/etc/aqua-account`：它只由下面 relogin 段的账户落地写。
+# 旧状态盘（Live 时代）只有家目录那份 oobe.state —— 那时候密码是安装器写的，
+# 盘上根本没有账户标记；只看状态文件就会直接进桌面，等于放用户进一个没有密码
+# 的默认账户。少了这个标记一律当第一次开机，重新走向导。
+if [ -e /etc/aqua-account ]; then
+  if [ -e $AQUA_HOME/.config/aqua/oobe.state ]; then
+    STATE_FILE=$AQUA_HOME/.config/aqua/oobe.state
+  elif [ -e /etc/aqua-oobe.state ]; then
+    STATE_FILE=/etc/aqua-oobe.state
+  fi
+fi
+if [ -n "$STATE_FILE" ]; then
+  aqua_apply_oobe_state "$STATE_FILE"
+  mkdir -p /run/aqua
+  echo done > /run/aqua/oobe-done
+  # /run/aqua 里是会话模式与 OOBE 标记；只允许 aqua 写，不能让任意进程
+  # 改 session-mode（27.3）。
+  chown $AQUA_UID:$AQUA_GID /run/aqua 2>/dev/null || true
+  chmod 0755 /run/aqua 2>/dev/null || true
+fi
+aqua_progress 30
+# 这里的 sleep 2 属于 P1-4（「去掉固定 sleep」），P0 不动，保持阶段边界干净。
+sleep 2
+# ── 设备权限（27.3）──────────────────────────────
+# 正式启动不再把 /dev/input/*、/dev/uinput、/dev/dri/*、/dev/kmsg 拆成 666：
+# 合成器经 seatd 拿设备 fd，外壳只走 Wayland seat，都不需要世界可读写。
+# 自动化验收需要注入/读串口时，用测试启动项加 `aqua.test_hooks=1` 显式打开。
+AQUA_TEST_HOOKS=0
+grep -qw 'aqua.test_hooks=1' /proc/cmdline 2>/dev/null && AQUA_TEST_HOOKS=1
+if [ "$AQUA_TEST_HOOKS" = 1 ]; then
+  echo "!!! 测试钩子已启用（aqua.test_hooks=1）：放开输入/uinput/串口权限"
+  chmod 666 /dev/input/event* /dev/input/mice /dev/input/mouse* 2>/dev/null
+  chmod 666 /dev/uinput 2>/dev/null
+  chmod 666 /dev/ttyS0 2>/dev/null
+else
+  # 默认按 udev 的 0660 root:input / 0600 root:root 保持最小权限；
+  # aqua 在 input 组内仍可读输入设备（需要直接读的旧工具），其它应用不行。
+  chgrp input /dev/input/event* /dev/input/mice /dev/input/mouse* 2>/dev/null
+  chmod 0660 /dev/input/event* /dev/input/mice /dev/input/mouse* 2>/dev/null
+  chmod 0600 /dev/uinput 2>/dev/null
+  chmod 0640 /dev/kmsg 2>/dev/null
+  chmod 0660 /dev/ttyS0 /dev/console 2>/dev/null
+fi
+# ── 可移动介质自动挂载
+# rootfs 没有 udisks2：aqua-mountd 以 root 轮询 lsblk，插盘自动挂到
+# /run/media/$AQUA_USER/<卷标>，拔盘自动卸；Finder 侧栏读的就是这里。
+mkdir -p /run/media/$AQUA_USER
+chown $AQUA_UID:$AQUA_GID /run/media/$AQUA_USER 2>/dev/null
+: > /tmp/aqua-mountd.log
+/usr/local/bin/aqua-mountd --base /run/media/$AQUA_USER --uid $AQUA_UID --gid $AQUA_GID >>/tmp/aqua-mountd.log 2>&1 &
+tail -F -n +1 /tmp/aqua-mountd.log &
+
+# ── 全盘索引（缺口 1.1）
+# Spotlight 以前每次输入都从三个目录现扫；现在由 aqua-indexd 常驻建索引
+# （inotify + SQLite，落 ~/.local/state/aqua/index.db），外壳只查索引。
+# 以用户身份跑：数据库要落在用户家目录、归用户所有，root 建的库普通用户读不了。
+if [ -x /usr/local/bin/aqua-indexd ] && [ -n "$AQUA_UID" ]; then
+  mkdir -p "$AQUA_HOME/.local/state/aqua"
+  chown -R "$AQUA_UID:$AQUA_GID" "$AQUA_HOME/.local/state" 2>/dev/null || true
+  if command -v setpriv >/dev/null 2>&1; then
+    HOME="$AQUA_HOME" XDG_STATE_HOME="$AQUA_HOME/.local/state" \
+      setpriv --reuid="$AQUA_UID" --regid="$AQUA_GID" --init-groups \
+      /usr/local/bin/aqua-indexd --daemon >/var/log/aqua-indexd.log 2>&1 &
+  else
+    su -s /bin/sh -c "HOME=$AQUA_HOME /usr/local/bin/aqua-indexd --daemon" \
+      "$AQUA_USER" >/var/log/aqua-indexd.log 2>&1 &
+  fi
+  echo "--- indexd 已启动（首次建索引，进度见 aqua-indexd --status）"
+fi
+chown $AQUA_UID:$AQUA_GID /run/user/$AQUA_UID; chmod 700 /run/user/$AQUA_UID
+/usr/sbin/seatd -g seat >/var/log/seatd.log 2>&1 &
+sleep 1
+
+# ── 假 logind 会话
+# 没有 systemd 当 PID1，但 libsystemd 的 sd-login 从来不问 logind：sd_pid_get_session()
+# 直接读 /proc/<pid>/cgroup 里的 session-N.scope，会话属性读 /run/systemd/sessions/N。
+# 只要把 niri 放进 user.slice/user-$AQUA_UID.slice/session-1.scope 并写好这几个文件，
+# polkit 的 session monitor 就认为我们有一个真会话——这是图形认证代理能被 pkexec
+# 选中的前提。polkit 的 fallback agent 只在「请求方有会话、但该会话没有代理」时
+# 兜底；请求方压根没有会话时它直接返回 no agent（实测：
+# `pkexec --disable-internal-agent` 报 "No authentication agent found."）。
+mkdir -p /sys/fs/cgroup 2>/dev/null
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
+mkdir -p /sys/fs/cgroup/user.slice/user-$AQUA_UID.slice/session-1.scope 2>/dev/null
+mkdir -p /run/systemd/sessions /run/systemd/seats /run/systemd/users
+cat > /run/systemd/sessions/1 <<EOF
+UID=$AQUA_UID
+USER=$AQUA_USER
+ACTIVE=1
+STATE=active
+REMOTE=0
+TYPE=wayland
+CLASS=user
+SCOPE=session-1.scope
+SEAT=seat0
+TTY=/dev/tty1
+DISPLAY=:0
+SERVICE=aqua
+AUDIT_SESSION=1
+LEADER=0
+EOF
+cat > /run/systemd/seats/seat0 <<EOF
+IS_SEAT0=1
+ACTIVE=1
+ACTIVE_UID=$AQUA_UID
+SESSIONS=1
+EOF
+cat > /run/systemd/users/$AQUA_UID <<EOF
+UID=$AQUA_UID
+NAME=$AQUA_USER
+STATE=active
+SESSION=1
+SEAT=seat0
+EOF
+chmod 644 /run/systemd/sessions/1 /run/systemd/seats/seat0 /run/systemd/users/$AQUA_UID 2>/dev/null
+
+echo "--- starting system bus ---"
+# polkit / NetworkManager 都要系统总线；没有 systemd 当 PID1，只能自己起。
+# machine-id 缺失时 dbus-daemon --system 会直接拒绝启动。
+mkdir -p /run/dbus
+# machine-id 缺失时 dbus-daemon --system 会直接拒绝启动。
+# /etc 是 tmpfs，每次开机都会重新生成一个 id，journald/polkit/蓝牙配对等
+# 按机器识别的状态就会漂移（27.5）。家目录是持久盘时把 id 存到
+# ~/.config/aqua/machine-id，下次开机先还原；没有持久盘就保持 live 语义。
+AQUA_MACHINE_ID_FILE=$AQUA_HOME/.config/aqua/machine-id
+mkdir -p $AQUA_HOME/.config/aqua 2>/dev/null
+if [ -s "$AQUA_MACHINE_ID_FILE" ]; then
+  cat "$AQUA_MACHINE_ID_FILE" > /etc/machine-id
+elif [ -s /etc/machine-id ]; then
+  cat /etc/machine-id > "$AQUA_MACHINE_ID_FILE"
+else
+  /usr/bin/dbus-uuidgen > /etc/machine-id
+  cat /etc/machine-id > "$AQUA_MACHINE_ID_FILE"
+fi
+# dbus 只认 32 位十六进制；持久文件损坏时重新生成，别让总线起不来。
+if ! grep -Eq '^[0-9a-f]{32}$' /etc/machine-id; then
+  /usr/bin/dbus-uuidgen > /etc/machine-id
+  cat /etc/machine-id > "$AQUA_MACHINE_ID_FILE"
+fi
+chmod 0444 /etc/machine-id
+chown $AQUA_UID:$AQUA_GID "$AQUA_MACHINE_ID_FILE" 2>/dev/null || true
+chmod 0644 "$AQUA_MACHINE_ID_FILE" 2>/dev/null || true
+dbus-daemon --system --nopidfile --fork 2>&1
+sleep 1
+
+# ── 最小 logind（缺口 1.3）
+# 没有 systemd 就没有 org.freedesktop.login1：Apple 菜单的睡眠/重启/关机/
+# 退出登录会全部失败，合盖和电源键也没人管。aqua-logind 把这几件事接过来：
+# 系统总线上的 login1.Manager、/proc/acpi 的合盖、/dev/input 的电源键。
+# 只有在真的没有 logind 时才起（装了 systemd 的系统上别抢它的名字）。
+if [ -x /usr/local/bin/aqua-logind ] && [ ! -e /run/systemd/system ]; then
+  mkdir -p /etc/aqua
+  [ -e /etc/aqua/power.conf ] || cat > /etc/aqua/power.conf <<'POWERCONF'
+# 合盖：suspend | ignore
+lid_close=suspend
+# 电源键：suspend | poweroff | ignore
+power_key=suspend
+POWERCONF
+  /usr/local/bin/aqua-logind >/var/log/aqua-logind.log 2>&1 &
+  sleep 0.3
+  if ! grep -q "已就绪" /var/log/aqua-logind.log 2>/dev/null; then
+    echo "!!! aqua-logind 没起来（见 /var/log/aqua-logind.log）"
+    tail -3 /var/log/aqua-logind.log 2>/dev/null
+  fi
+fi
+aqua_progress 50
+
+echo "--- starting polkitd ---"
+if [ -x /usr/local/bin/aqua-supervisor ] \
+   && [ -r /usr/local/share/aqua/services-system.conf ]; then
+  echo "--- starting system supervisor (polkit/NM/chrony/cups) ---"
+  mkdir -p /var/log/aqua
+  /usr/local/bin/aqua-supervisor --system >/var/log/aqua-supervisor.log 2>&1 &
+  sleep 1
+else
+  /usr/lib/polkit-1/polkitd --no-debug >/var/log/polkitd.log 2>&1 &
+
+  echo "--- starting NetworkManager ---"
+  /usr/sbin/NetworkManager --no-daemon >/var/log/NetworkManager.log 2>&1 &
+  sleep 1
+
+  # 时间同步：Live 没有 systemd 当 PID1，chronyd 只能在这里拉起。
+  # /run 是 tmpfs，镜像里预建的 /run/chrony 不会留到启动后；chronyd 降权到
+  # _chrony 后要能写 pid/socket，所以先建目录再 chown。
+  if [ -x /usr/sbin/chronyd ]; then
+    echo "--- starting chronyd ---"
+    mkdir -p /run/chrony /var/lib/chrony
+    chown _chrony:_chrony /run/chrony /var/lib/chrony 2>/dev/null || true
+    /usr/sbin/chronyd -f /etc/chrony/chrony.conf >/var/log/chronyd.log 2>&1 &
+  fi
+
+  # 打印服务：编辑器/预览的打印面板只负责提交，队列由 cupsd 管。
+  # 没有 systemd 当 PID1，所以和 NetworkManager 一样在这里直接拉起；
+  # 缺 CUPS 的镜像保持原样，打印面板仍会明确报「找不到打印命令」。
+  if [ -x /usr/sbin/cupsd ]; then
+    echo "--- starting cupsd ---"
+    # /run 是 tmpfs，镜像里预建的 /run/cups 不会留到启动后；cupsd 需要这个目录。
+    mkdir -p /run/cups
+    chown root:lp /run/cups 2>/dev/null || true
+    /usr/sbin/cupsd -f >/var/log/cupsd.log 2>&1 &
+  fi
+fi
+sleep 1
+aqua_progress 65
+
+echo "--- starting session bus ---"
+rm -f /tmp/aqua-session-bus
+setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+  XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+  dbus-daemon --config-file=/etc/dbus-1/session-aqua.conf --fork
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/aqua-session-bus
+echo "bus=$DBUS_SESSION_BUS_ADDRESS"
+
+# 兜底要真的只是兜底：null sink 一旦也挂上，WirePlumber 可能把它选成默认输出，
+# 结果就是「VM 加了声卡，音量还是写进虚拟设备」。所以先看内核有没有硬件声卡，
+# 有就把 null sink 配置改名禁用。
+if [ -r /proc/asound/cards ] && ! grep -q "no soundcards" /proc/asound/cards; then
+  for f in /etc/pipewire/pipewire.conf.d/*null*.conf; do
+    [ -f "$f" ] || continue
+    mv "$f" "$f.disabled"
+    echo "audio: 检测到硬件声卡，禁用 null sink（$f）"
+  done
+else
+  echo "audio: 没有硬件声卡，保留 null sink"
+fi
+mkdir -p /run/user/$AQUA_UID
+chown $AQUA_UID:$AQUA_GID /run/user/$AQUA_UID
+echo "--- starting pipewire ---"
+if [ -x /usr/local/bin/aqua-supervisor ] \
+   && [ -r /usr/local/share/aqua/services-session.conf ]; then
+  echo "--- starting session supervisor (pipewire/wireplumber/pulse) ---"
+  setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+    XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+    DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS \
+    /usr/local/bin/aqua-supervisor --session >/var/log/aqua-supervisor-session.log 2>&1 &
+  sleep 2
+else
+  setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+    XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+    DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS \
+    pipewire >/var/log/pipewire.log 2>&1 &
+  sleep 1
+  setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+    XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+    DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS \
+    wireplumber >/var/log/wireplumber.log 2>&1 &
+  sleep 1
+  # PulseAudio 兼容层：pactl 走这里，控制中心在 wpctl 写不进去时用它兜底。
+  setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+    XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+    DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS \
+    pipewire-pulse >/var/log/pipewire-pulse.log 2>&1 &
+  sleep 1
+fi
+# 会话总线在文件顺序上晚于 polkit/NM（这一段不改服务顺序），所以归到 80；
+# 50/65/80 仍然单调递增。
+aqua_progress 80
+
+echo "--- shell log tail ---"
+: > /tmp/aqua-shell.log
+chown $AQUA_UID:$AQUA_GID /tmp/aqua-shell.log
+tail -F -n +1 /tmp/aqua-shell.log &
+touch /run/aqua-setup-done
+fi
+export AQUA_VIRTUAL_AUDIO="${AQUA_VIRTUAL_AUDIO:-0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/tmp/aqua-session-bus}"
+echo "=== AQUA ON NIRI INIT $(date -u 2>/dev/null) setup=$([ -e /run/aqua-setup-done ] && echo done || echo first) ==="
+
+# ── 首次开机向导────────────────────
+# 状态文件（/etc/aqua-oobe.state 或 ~/.config/aqua/oobe.state）存在就是「配置
+# 过了」，直接进桌面；否则进向导。向导负责账户与密码，所以没有安装器，也没有
+# 「跳过」：向导没写 oobe-done 就再拉一次（见 aqua-session），绝不放用户进一个
+# 没有密码的默认账户桌面。
+mkdir -p /run/aqua
+chown $AQUA_UID:$AQUA_GID /run/aqua 2>/dev/null || true
+chmod 0755 /run/aqua
+if [ -e /run/aqua/oobe-done ]; then
+  echo normal > /run/aqua/session-mode
+else
+  echo oobe > /run/aqua/session-mode
+  echo "OOBE: 本次会话进向导（/run/aqua/session-mode=oobe）"
+fi
+
+# root 侧监听：向导以普通用户身份跑，写不了 /etc。它把语言 / 时区 / 键盘写成
+# key=value，这里轮询落盘；键值都做白名单，别让一个用户可写的文件变成 root
+# 后门。
+#
+# **账户不在这里处理**：改名要动 /etc/passwd 和状态盘上的家目录，必须等会话
+# 退出以后由下面的 relogin 段以 root 做（向导写 /run/aqua/account.env）。也
+# 只在向导会话里起这个监听 —— relogin 之后的新 /init 不需要第二份，否则两个
+# watcher 会抢同一个 oobe.env。
+if [ "$(cat /run/aqua/session-mode 2>/dev/null)" = oobe ]; then
+(
+  while :; do
+    if [ -s /run/aqua/oobe.env ]; then
+      tz=; lang=; language=; xkb=
+      while IFS='=' read -r key value; do
+        case "$key" in
+          timezone) tz=$value ;;
+          lang) lang=$value ;;
+          language) language=$value ;;
+          xkb) xkb=$value ;;
+        esac
+      done < /run/aqua/oobe.env
+      # 时区必须是 zoneinfo 里真实存在的路径形状，否则回默认值：下面会把它
+      # 写进 profile.d，不能让用户文件里的分号/换行变成登录脚本。
+      if printf '%s' "$tz" | grep -Eq '^[A-Za-z0-9_+/-]+$' \
+         && [ -e "/usr/share/zoneinfo/$tz" ]; then
+        ln -sf "/usr/share/zoneinfo/$tz" /etc/localtime
+        echo "OOBE: 时区 → $tz"
+      else
+        tz=Asia/Shanghai
+      fi
+      if printf '%s' "$lang" | grep -Eq '^[a-z]{2,3}_[A-Z]{2}\.UTF-8$' \
+         && printf '%s' "$language" | grep -Eq '^[A-Za-z_@.]+$'; then
+        printf 'LANG=%s\nLANGUAGE=%s\n' "$lang" "$language" > /etc/default/locale
+        # 登录 shell 也要能看到（foot 是交互登录，会读 profile.d）
+        printf 'export TZ=%s\nexport LANG=%s\nexport LANGUAGE=%s\n' \
+          "$tz" "$lang" "$language" > /etc/profile.d/10-aqua-locale.sh
+        echo "OOBE: 语言 → $lang（$language）"
+      else
+        lang=zh_CN.UTF-8
+        language=zh_CN:zh
+      fi
+      if printf '%s' "$xkb" | grep -Eq '^[a-z][a-z0-9_-]*$'; then
+        sed -i "s/^\( *\)XKBLAYOUT=.*/\1XKBLAYOUT=\"$xkb\"/" /etc/default/keyboard 2>/dev/null
+        # niri 的键盘布局写在 config.kdl 的 xkb 段；下次起会话生效
+        sed -i "s/^\( *\)layout \"[a-z][a-z0-9_-]*\"\(.*\)$/\1layout \"$xkb\"\2/" /etc/niri/config.kdl 2>/dev/null
+        echo "OOBE: 键盘 → $xkb（config.kdl 热载，niri 立即切）"
+      fi
+      # 留给下一次 /init（relogin 后新会话）：只认这个文件，不猜 /etc/localtime。
+      # XKB 也带上：账户落地时要把这份状态写进 oobe.state，下次开机才不用再问。
+      printf 'TZ=%s\nLANG=%s\nLANGUAGE=%s\nXKB=%s\n' \
+        "${tz:-Asia/Shanghai}" "${lang:-zh_CN.UTF-8}" "${language:-zh_CN:zh}" "${xkb:-us}" \
+        > /etc/default/aqua-oobe
+      # 这里**不写** oobe.state：账户还没落盘，写了就等于替向导宣布「配置完了」，
+      # 用户会绕过账户页。状态文件由下面 relogin 段的账户落地一起写。
+      rm -f /run/aqua/oobe.env
+      echo "OOBE: 语言/时区/键盘已应用（账户等 relogin 时落盘）"
+    fi
+    sleep 0.5
+  done
+) &
+fi
+
+echo "--- launching niri ---"
+# 退出登录后的重拉：旧 niri 已退出，但 portal / 外壳守护进程可能还挂在
+# 旧 Wayland socket 上，先收干净再起新会话。
+# 条件与 wait 段保持一致（标记 + account.env），否则「标记丢了但账户待落地」时
+# 这段清理会被跳过，旧 guard 会跨到新 niri 里再拉一扇外壳。
+if [ -f /run/user/$AQUA_UID/aqua-relogin ] || [ -s /run/aqua/account.env ]; then
+  echo "--- relogin: stop old portal/shell ---"
+  export AQUA_SHELL_START_DELAY=2
+  pkill -f '/usr/libexec/xdg-desktop-portal' 2>/dev/null
+  pkill -f '/usr/local/bin/aqua-portal' 2>/dev/null
+  pkill -f '/usr/local/bin/aqua-shell' 2>/dev/null
+  for p in /proc/[0-9]*; do
+    pid=${p##*/}
+    [ "$pid" = "$$" ] && continue
+    args=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null)
+    argv0=${args%%$'\n'*}
+    argv2=$(printf '%s\n' "$args" | sed -n '3p')
+    hit=0
+    case "$argv0" in
+      /usr/local/bin/aqua-shell|/usr/local/bin/aqua-shell-guard|\
+      /usr/local/bin/aqua-portal|/usr/libexec/xdg-desktop-portal|\
+      /usr/libexec/xdg-desktop-portal-gtk|/usr/libexec/xdg-desktop-portal-wlr)
+        hit=1
+        ;;
+      sh|/bin/sh|/usr/bin/sh|bash|/bin/bash)
+        case "$argv2" in
+          /usr/local/bin/aqua-shell*|/usr/local/bin/aqua-portal*|\
+          /usr/libexec/xdg-desktop-portal*)
+            hit=1
+            ;;
+        esac
+        ;;
+    esac
+    if [ "$hit" = 1 ]; then
+      echo "relogin: kill $pid $argv0 ${argv2:+$argv2}"
+      kill -9 "$pid" 2>/dev/null
+    fi
+  done
+  sleep 1
+  rm -f /run/user/$AQUA_UID/aqua-relogin
+fi
+# 虚拟 sink 没有硬件音量（PulseAudio 接口把它标成 HARDWARE，写值无效）。
+# 默认输出仍是它时，让服务层把音量记在 /tmp 的文件里，滑杆才不会被 100% 弹回。
+# pipewire-pulse 的 socket 不是一启动就能连，最多等 8 秒。
+# root 直连会被 PulseAudio 协议拒（uid 0 不是普通客户端），必须用 aqua 身份问。
+# 默认输出是 aqua-null-sink 时，服务层改走 /tmp 的虚拟音量记忆。
+for _ in 1 2 3 4 5 6 7 8; do
+  if setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+       XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+       pactl get-default-sink 2>/dev/null | grep -qx aqua-null-sink; then
+    export AQUA_VIRTUAL_AUDIO=1
+    break
+  fi
+  sleep 1
+done
+AQUA_SINK=$(setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+  XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+  pactl get-default-sink 2>/dev/null)
+echo "audio default_sink=${AQUA_SINK:-none} virtual=${AQUA_VIRTUAL_AUDIO:-0}"
+# ── P0：交棒 ─────────────────────────────────────
+# 顺序必须是「先 quit、再 exec niri」；反过来 niri 会抢不到 DRM master。
+# --retain-splash：退出时**不**恢复文本控制台，最后一帧留在屏幕上，
+# 直到 niri 第一次 modeset 才被替换（P0 允许 logo 消失后约 8.8 秒黑场）。
+aqua_progress 90
+sleep 0.15
+aqua_progress 100
+sleep 0.15
+if [ "${AQUA_SPLASH:-0}" = 1 ]; then
+  /usr/bin/plymouth quit --retain-splash --wait >>/var/log/plymouth.log 2>&1 || true
+  echo "plymouth quit（retain-splash），交棒 niri"
+fi
+cd $AQUA_HOME
+setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+  USER=$AQUA_USER LOGNAME=$AQUA_USER \
+  XDG_RUNTIME_DIR=/run/user/$AQUA_UID LIBSEAT_BACKEND=seatd \
+  XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=niri \
+  XDG_SESSION_ID=1 XDG_SEAT=seat0 XDG_VTNR=1 \
+  XCURSOR_THEME=default XCURSOR_SIZE=24 \
+  TZ="$TZ" LANG="$LANG" LANGUAGE="$LANGUAGE" \
+  AQUA_VIRTUAL_AUDIO=$AQUA_VIRTUAL_AUDIO \
+  AQUA_SHELL_START_DELAY=$AQUA_SHELL_START_DELAY \
+  DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS \
+  niri --session --config /etc/niri/config.kdl &
+NIRI_PID=$!
+# 整棵进程树（外壳、foot、pkexec）都继承这个 cgroup，sd_pid_get_session 才知道
+# 它们属于 session-1；LEADER 顺手补上，polkit 有时会读它。
+if [ -n "$NIRI_PID" ]; then
+  echo "$NIRI_PID" > /sys/fs/cgroup/user.slice/user-$AQUA_UID.slice/session-1.scope/cgroup.procs 2>/dev/null
+  sed -i "s/^LEADER=.*/LEADER=$NIRI_PID/" /run/systemd/sessions/1 2>/dev/null
+  echo "niri pid=$NIRI_PID in session-1.scope"
+fi
+
+# ── xdg-desktop-portal
+# 以前只有 niri 的 mutter 兼容层：应用要文件选择器 / 截图时没有后端。
+# 现在接 xdg-desktop-portal；默认后端 gtk（文件选择器 / OpenURI），
+# Screenshot / ScreenCast 交给 wlr（grim + slurp）。
+# 必须等 niri 把 wayland socket 建好再起，否则 gtk 后端拿不到 display。
+echo "--- starting xdg-desktop-portal ---"
+WAYLAND_SOCKET=""
+for _ in $(seq 1 50); do
+  for sock in /run/user/$AQUA_UID/wayland-*; do
+    if [ -S "$sock" ]; then
+      WAYLAND_SOCKET=$(basename "$sock")
+      break
+    fi
+  done
+  [ -n "$WAYLAND_SOCKET" ] && break
+  sleep 0.1
+done
+echo "portal display=${WAYLAND_SOCKET:-none}"
+if [ -n "$WAYLAND_SOCKET" ]; then
+  # 重登录时旧 portal 还指向已经消失的 wayland socket；先收掉，核心会按新
+  # 激活环境重新拉起后端。
+  pkill -f '/usr/libexec/xdg-desktop-portal' 2>/dev/null
+  pkill -f '/usr/local/bin/aqua-portal' 2>/dev/null
+  # portal supervisor 的锁和子进程都指向旧 Wayland socket；重登录必须先收掉，
+  # 否则新 socket 起来后旧 supervisor 会把 portal 拉回已消失的 display。
+  pkill -f '/usr/local/bin/aqua-supervisor --portals' 2>/dev/null
+  rm -rf /run/user/$AQUA_UID/aqua-supervisor-portal 2>/dev/null || true
+  : > /tmp/aqua-portal.log
+  chown $AQUA_UID:$AQUA_GID /tmp/aqua-portal.log
+  # D-Bus 激活的后端进程拿不到 niri 的 env；先把 display / desktop 写进总线
+  # 的 activation environment，gtk / wlr 后端被拉起时才知道往哪块屏画。
+  setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+    USER=$AQUA_USER LOGNAME=$AQUA_USER \
+    XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+    XDG_CONFIG_HOME=$AQUA_HOME/.config \
+    DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS \
+    dbus-update-activation-environment --verbose \
+      WAYLAND_DISPLAY="$WAYLAND_SOCKET" XDG_CURRENT_DESKTOP=niri \
+      XDG_SESSION_TYPE=wayland XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+      XDG_CONFIG_HOME=$AQUA_HOME/.config >/tmp/aqua-portal-env.log 2>&1
+  if [ -x /usr/local/bin/aqua-supervisor ] \
+     && [ -r /usr/local/share/aqua/services-portal.conf ]; then
+    echo "--- starting portal supervisor ---"
+    setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+      USER=$AQUA_USER LOGNAME=$AQUA_USER \
+      XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+      XDG_CONFIG_HOME=$AQUA_HOME/.config \
+      XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=niri \
+      WAYLAND_DISPLAY="$WAYLAND_SOCKET" \
+      DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS \
+      AQUA_SUPERVISOR_LOG_DIR=/tmp \
+      AQUA_SUPERVISOR_RUN_DIR=/run/user/$AQUA_UID/aqua-supervisor-portal \
+      /usr/local/bin/aqua-supervisor --portals >/tmp/aqua-portal-supervisor.log 2>&1 &
+    echo "portal supervisor pid=$!"
+    touch /tmp/xdg-desktop-portal.log
+    chown $AQUA_UID:$AQUA_GID /tmp/xdg-desktop-portal.log
+    tail -F -n +1 /tmp/xdg-desktop-portal.log &
+  else
+    setpriv --reuid=$AQUA_UID --regid=$AQUA_GID --init-groups env HOME=$AQUA_HOME \
+      USER=$AQUA_USER LOGNAME=$AQUA_USER \
+      XDG_RUNTIME_DIR=/run/user/$AQUA_UID \
+      XDG_CONFIG_HOME=$AQUA_HOME/.config \
+      XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=niri \
+      WAYLAND_DISPLAY="$WAYLAND_SOCKET" \
+      DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS \
+      /usr/libexec/xdg-desktop-portal >/tmp/aqua-portal.log 2>&1 &
+    echo "portal pid=$!"
+    tail -F -n +1 /tmp/aqua-portal.log &
+  fi
+else
+  echo "portal skipped: no wayland socket"
+fi
+
+# 解法：先起一个 text 主题的 plymouthd——它会把 VT 明确设回 KD_TEXT；等它起来
+# （`--ping` 通）之后再清屏 + 写提示，这一次清屏是真生效的。同时在失败期间把
+# 控制台 loglevel 压到 1，防止退出音频子系统时再冒 KERN_ERR 把屏幕写花。
+# panic/oops 不受影响：内核进 panic 会 console_verbose() 把级别拉到 15，照样打。
+aqua_console_loglevel() {
+  echo "$1" > /proc/sys/kernel/printk 2>/dev/null || true
+}
+
+aqua_fail_text() {
+  # $1=第几次失败 $2=niri 退出码
+  printf '\033[H\033[2J'
+  printf '\n\n'
+  printf '        Aqua DE did not start\n'
+  printf '        ----------------------\n\n'
+  printf '        niri exited during startup (exit=%s).\n\n' "$2"
+  if [ "$1" -le 3 ]; then
+    printf '        Attempt %s of 3 - retrying automatically in 60 seconds.\n' "$1"
+    printf '        Press Enter to retry now.\n\n'
+  else
+    printf '        Attempt %s - automatic retries stopped.\n' "$1"
+    printf '        Press Enter to try once more.\n'
+    printf '        Ctrl+Alt+F1 shows the boot log; Ctrl+Alt+Del reboots.\n\n'
+  fi
+  printf '        Log: /tmp/aqua-shell.log  /var/log/plymouth.log\n\n'
+  printf '        state: session=%s storage=%s relogin=%s account=%s done=%s account-file=%s\n' \
+    "$(cat /run/aqua/session-mode 2>/dev/null || echo -)" \
+    "$(cat /run/aqua/storage 2>/dev/null || echo -)" \
+    "$([ -f /run/user/$AQUA_UID/aqua-relogin ] && echo yes || echo no)" \
+    "$([ -s /run/aqua/account.env ] && echo yes || echo no)" \
+    "$([ -f /run/aqua/oobe-done ] && echo yes || echo no)" \
+    "$([ -f /etc/aqua-account ] && echo yes || echo no)"
+  if [ -s /tmp/aqua-shell.log ]; then
+    printf '\n        --- last lines of /tmp/aqua-shell.log ---\n'
+    tail -n 8 /tmp/aqua-shell.log 2>/dev/null | cut -c1-100 | sed 's/^/        /'
+  fi
+}
+
+aqua_fail_screen() {
+  code=$1
+  echo "!!! niri exited ($code)"
+  /usr/bin/plymouth quit >/dev/null 2>&1 || true
+  aqua_console_loglevel 1
+
+  n=$(cat /run/aqua-boot-failures 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" > /run/aqua-boot-failures 2>/dev/null || true
+
+  # text 主题的 plymouthd：只为把 VT 明确设回 KD_TEXT，消息本身不用它画
+  /usr/sbin/plymouthd --mode=boot --attach-to-session \
+      --pid-file=/run/plymouth/pid \
+      --kernel-command-line="plymouth.ignore-serial-consoles plymouth.splash=text" \
+      >>/var/log/plymouth.log 2>&1 || true
+  for _ in $(seq 1 40); do /usr/bin/plymouth --ping >/dev/null 2>&1 && break; sleep 0.05; done
+  /usr/bin/plymouth show-splash >>/var/log/plymouth.log 2>&1 || true
+  sleep 0.3
+
+  { aqua_fail_text "$n" "$code"; } > /dev/tty0 2>/dev/null || true
+
+  # 串口留证：这一屏到底画在哪张 VT、plymouth 有没有起来
+  echo "fail-screen: n=$n code=$code active=$(cat /sys/class/tty/tty0/active 2>/dev/null)"
+
+  if [ "$n" -le 3 ]; then
+    read -r -t 60 _ < /dev/tty0 2>/dev/null || true
+  else
+    while :; do
+      read -r _ < /dev/tty0 2>/dev/null && break
+      sleep 1
+    done
+  fi
+
+  # 回正常启动：恢复 loglevel，等下一次 /init 重新拉起 splash
+  aqua_console_loglevel 3
+  /usr/bin/plymouth quit >/dev/null 2>&1 || true
+  exec /init
+}
+
+# ── 账户落地（向导 → relogin）────────────────────────────────────────────────
+# 向导以普通用户身份跑：写不了 /etc/passwd、/etc/shadow，也搬不动状态盘上的
+# 家目录。它把用户名 / 显示名 / 密码写进 /run/aqua/account.env（0600，只活到
+# 本次启动），然后请求整会话 relogin —— niri 退出后由这里以 root 落盘，再
+# `exec /init` 用新身份重拉会话。
+#
+# 安全边界：/run/aqua 是用户可写的，所以每个字段都做白名单校验，并且**只允许
+# 改 UID 1000 这一个账户**（绝不接受文件里指定别的账户）。任何一项不合法就
+# 整体不落地，并且不写 oobe-done —— 新会话会重新进向导，而不是把用户放进一个
+# 没有密码的桌面。
+aqua_apply_account() {
+  f=/run/aqua/account.env
+  [ -s "$f" ] || return 0
+  username=; display=; password=
+  while IFS='=' read -r key value; do
+    case "$key" in
+      username) username=$value ;;
+      display) display=$value ;;
+      password) password=$value ;;
+    esac
+  done < "$f"
+  rm -f "$f"
+  # 从这里开始 oobe-done 一律先摘掉：成功时在最后重新写上，失败就保持缺席，
+  # 新会话因此重新进向导。
+  rm -f /run/aqua/oobe-done
+
+  # —— 校验（全部通过才动手）——
+  if ! printf '%s' "$username" | grep -Eq '^[a-z][a-z0-9_-]{0,31}$'; then
+    echo "account: 用户名不合法（${username:-空}），不落地"
+    return 1
+  fi
+  case "$username" in
+    root|nobody|daemon|bin|sys)
+      echo "account: 拒绝保留名 $username，不落地"
+      return 1
+      ;;
+  esac
+  if [ "$username" != "$AQUA_USER" ] && getent passwd "$username" >/dev/null 2>&1; then
+    echo "account: 用户 $username 已存在，不落地"
+    return 1
+  fi
+  if [ -n "$display" ] && ! printf '%s' "$display" | grep -Eq '^[^:,]{1,64}$'; then
+    echo "account: 显示名不合法（不能含 : 或 ,，最长 64），不落地"
+    return 1
+  fi
+  if [ ${#password} -lt 8 ] || [ ${#password} -gt 128 ]; then
+    echo "account: 密码长度不在 8..128，不落地"
+    return 1
+  fi
+
+  old_user=$AQUA_USER
+  old_home=$AQUA_HOME
+  new_home=/home/$username
+
+  # 旧会话里还挂着外壳 / portal，先收掉：它们拿着旧 HOME，改名后路径就没了。
+  # 只收这两类 —— 会话级的 dbus / pipewire / supervisor 在 relogin 时不会重启
+  # （它们在 /run/aqua-setup-done 那一段里），全杀会把声音和总线弄没。
+  pkill -f '/usr/local/bin/aqua-shell' 2>/dev/null
+  pkill -f '/usr/local/bin/aqua-portal' 2>/dev/null
+  pkill -f '/usr/libexec/xdg-desktop-portal' 2>/dev/null
+  sleep 0.5
+
+  # 旧状态盘把 passwd/shadow/group/gshadow bind 到了盘上的副本，而 usermod /
+  # chpasswd / sed 都是「写临时文件再 rename」——那会把 bind 顶掉：改动在当前
+  # 会话里看不见，重启后又回退。新模型里 /etc 本身就在 overlay 上层（跟着状态
+  # 盘持久），所以先把副本内容并回 /etc，再摘掉这四个 bind。
+  for f in passwd shadow group gshadow; do
+    t=/etc/$f
+    [ -e "$t" ] || continue
+    mountpoint -q "$t" 2>/dev/null || continue
+    s="$AQUA_HOME/.aqua-system/$f"
+    if umount "$t" 2>/dev/null; then
+      if [ -f "$s" ]; then
+        cp -a "$s" "$t" 2>/dev/null || true
+        # 副本已经并进 /etc（上层自己就持久），删掉源文件：否则下次开机
+        # aqua_persist_file 看到源还在，会把这份旧副本再 bind 上去盖住新账户。
+        rm -f "$s"
+      fi
+      sed -i "\|^$t\$|d" /run/aqua/persist 2>/dev/null || true
+    else
+      echo "account: $t 的旧状态盘 bind 摘不掉，改名/密码可能写不回盘"
+    fi
+  done
+
+  # 1) 状态盘上的家目录：同一文件系统内 rename，不搬数据。
+  state_moved=0
+  if [ -d "$AQUA_STATE_BASE/home/$old_user" ] \
+     && [ ! -e "$AQUA_STATE_BASE/home/$username" ]; then
+    if mv "$AQUA_STATE_BASE/home/$old_user" "$AQUA_STATE_BASE/home/$username" 2>/dev/null; then
+      state_moved=1
+    else
+      echo "account: 状态盘家目录改名失败（数据仍在 $AQUA_STATE_BASE/home/$old_user）"
+    fi
+  fi
+  # 2) 账户改名（只动四个账户文件里的登录名 / 家目录字段）。usermod 在该用户
+  #    还有进程在跑时会拒绝改名，所以留了直接编辑的兜底；两条路都失败就把盘上
+  #    的目录改回去，整体当没发生过 —— 向导会重新问一次，家目录原封不动。
+  if [ "$username" != "$old_user" ]; then
+    renamed=0
+    if usermod -l "$username" -d "$new_home" "$old_user" 2>>/var/log/aqua-account.log; then
+      renamed=1
+    else
+      echo "account: usermod 改名被拒（见 /var/log/aqua-account.log），改用直接编辑账户文件"
+      for f in /etc/passwd /etc/shadow /etc/group /etc/gshadow; do
+        [ -f "$f" ] && cp -a "$f" "$f.aqua-bak" 2>/dev/null
+      done
+      sed -i "s/^${old_user}:/${username}:/" \
+        /etc/passwd /etc/shadow /etc/group /etc/gshadow 2>/dev/null
+      sed -i "s|^\(${username}:[^:]*:[^:]*:[^:]*:[^:]*:\)${old_home}:|\1${new_home}:|" \
+        /etc/passwd 2>/dev/null
+      # 组成员列表（group / gshadow 第 4 列）里出现的旧名字
+      for f in /etc/group /etc/gshadow; do
+        [ -f "$f" ] || continue
+        awk -F: -v OFS=: -v old="$old_user" -v new="$username" '
+          NF >= 4 {
+            n = split($4, m, ","); out = ""
+            for (i = 1; i <= n; i++) {
+              if (m[i] == old) m[i] = new
+              out = out (i > 1 ? "," : "") m[i]
+            }
+            $4 = out
+          }
+          { print }' "$f" > "$f.aqua-new" 2>/dev/null \
+          && cat "$f.aqua-new" > "$f" 2>/dev/null
+        rm -f "$f.aqua-new"
+      done
+      if getent passwd "$username" >/dev/null 2>&1 \
+         && ! getent passwd "$old_user" >/dev/null 2>&1; then
+        renamed=1
+        rm -f /etc/passwd.aqua-bak /etc/shadow.aqua-bak \
+              /etc/group.aqua-bak /etc/gshadow.aqua-bak
+      else
+        echo "account: 直接编辑也没成功，回滚账户文件"
+        for f in /etc/passwd /etc/shadow /etc/group /etc/gshadow; do
+          [ -f "$f.aqua-bak" ] && cp -a "$f.aqua-bak" "$f" 2>/dev/null
+          rm -f "$f.aqua-bak"
+        done
+      fi
+    fi
+    if [ "$renamed" != 1 ]; then
+      echo "account: 改名失败，保持 $old_user"
+      [ "$state_moved" = 1 ] \
+        && mv "$AQUA_STATE_BASE/home/$username" "$AQUA_STATE_BASE/home/$old_user" 2>/dev/null
+      return 1
+    fi
+    getent group "$old_user" >/dev/null 2>&1 \
+      && groupmod -n "$username" "$old_user" 2>/dev/null || true
+  fi
+  # 3) 家目录挂载点跟着新名字走（tmpfs 或 bind 都行；bind 认的是 inode，源目录
+  #    改名不影响它）。搬不动也没关系：新 /init 的 aqua_setup_home 会把
+  #    $AQUA_STATE_BASE/home/<新名字> 重新 bind 到 /home/<新名字>。
+  if [ "$new_home" != "$old_home" ]; then
+    if mountpoint -q "$old_home" 2>/dev/null; then
+      mkdir -p "$new_home"
+      mount --move "$old_home" "$new_home" 2>/dev/null \
+        || echo "account: 家目录挂载点没搬走（$old_home → $new_home）"
+    elif [ -d "$old_home" ] && [ ! -e "$new_home" ]; then
+      mv "$old_home" "$new_home" 2>/dev/null || true
+    elif [ -d "$old_home" ]; then
+      echo "account: 旧家目录 $old_home 留在原地（$new_home 已经存在）"
+    fi
+  fi
+  # 4) 组：桌面要 seat / audio / video / render / input，sudo 给授权弹窗用。
+  for g in sudo seat audio video render input plugdev netdev; do
+    getent group "$g" >/dev/null 2>&1 \
+      && usermod -aG "$g" "$username" 2>/dev/null || true
+  done
+  # 5) 显示名进 GECOS（usermod -c 比 chfn 稳：后者可能没装，或者要走 PAM）。
+  if [ -n "$display" ]; then
+    usermod -c "$display" "$username" 2>/dev/null \
+      || chfn -f "$display" "$username" 2>/dev/null || true
+  fi
+  # 6) Spotlight 索引守护进程是会话级常驻，relogin 不会重启它，而它拿着旧 HOME：
+  #    改名后旧路径已经空了，按新家目录重启一份，否则索引会落在空目录里。
+  if [ -x /usr/local/bin/aqua-indexd ]; then
+    pkill -f '/usr/local/bin/aqua-indexd' 2>/dev/null
+    sleep 0.3
+    mkdir -p "$new_home/.local/state/aqua" 2>/dev/null
+    chown -R "$AQUA_UID:$AQUA_GID" "$new_home/.local/state" 2>/dev/null || true
+    if command -v setpriv >/dev/null 2>&1; then
+      HOME="$new_home" XDG_STATE_HOME="$new_home/.local/state" \
+        setpriv --reuid="$AQUA_UID" --regid="$AQUA_GID" --init-groups \
+        /usr/local/bin/aqua-indexd --daemon >/var/log/aqua-indexd.log 2>&1 &
+    fi
+  fi
+  # 7) 密码：明文只在这一行管道里过一下，日志绝不打印。
+  if ! printf '%s:%s\n' "$username" "$password" | chpasswd 2>/dev/null; then
+    echo "account: chpasswd 失败，不落地"
+    return 1
+  fi
+  # 给外壳一个「密码确实存在」的旁证：/etc/shadow 用户不可读，只能由 root 落。
+  : > /run/aqua/password-set 2>/dev/null
+  chown "$AQUA_UID:$AQUA_GID" /run/aqua/password-set 2>/dev/null || true
+
+  # 8) 状态文件：下次开机跳过向导。/etc 跟着状态盘持久，家目录那份是兜底。
+  #    语言 / 时区 / 键盘取 watcher 刚写好的 /etc/default/aqua-oobe。
+  oobe_tz=$(sed -n 's/^TZ=//p' /etc/default/aqua-oobe 2>/dev/null | head -n 1)
+  oobe_lang=$(sed -n 's/^LANG=//p' /etc/default/aqua-oobe 2>/dev/null | head -n 1)
+  oobe_language=$(sed -n 's/^LANGUAGE=//p' /etc/default/aqua-oobe 2>/dev/null | head -n 1)
+  oobe_xkb=$(sed -n 's/^XKB=//p' /etc/default/aqua-oobe 2>/dev/null | head -n 1)
+  state_body=$(printf 'TZ=%s\nLANG=%s\nLANGUAGE=%s\nXKB=%s\nDISPLAY=%s\nDONE=1\n' \
+    "${oobe_tz:-Asia/Shanghai}" "${oobe_lang:-zh_CN.UTF-8}" \
+    "${oobe_language:-zh_CN:zh}" "${oobe_xkb:-us}" "$display")
+  printf '%s' "$state_body" > /etc/aqua-oobe.state 2>/dev/null || true
+  mkdir -p "$new_home/.config/aqua" 2>/dev/null
+  printf '%s' "$state_body" > "$new_home/.config/aqua/oobe.state" 2>/dev/null || true
+  chown -R "$AQUA_UID:$AQUA_GID" "$new_home/.config" 2>/dev/null || true
+
+  mkdir -p /etc/aqua 2>/dev/null
+  printf 'LOGIN=%s\nDISPLAY=%s\nHOME=%s\n' "$username" "$display" "$new_home" \
+    > /etc/aqua-account 2>/dev/null
+
+  # 9) 向导算完成了：新 /init 看到 oobe-done 才进桌面，而不是再问一遍。
+  : > /run/aqua/oobe-done
+  chown "$AQUA_UID:$AQUA_GID" /run/aqua/oobe-done 2>/dev/null || true
+  echo "account: 已落地 user=$username home=$new_home"
+  return 0
+}
+
+NIRI_START=$(date +%s)
+wait $NIRI_PID
+NIRI_CODE=$?
+NIRI_END=$(date +%s)
+if [ -f /run/user/$AQUA_UID/aqua-relogin ] || [ -s /run/aqua/account.env ]; then
+  echo "=== relogin requested, restarting niri ==="
+  # 向导交棒：账户与密码在这里落地（会话已经退出，root 才能安全改名）。
+  aqua_apply_account || echo "account: 落地失败，新会话会重新进向导"
+  # niri 退出不等于它的子进程都退了：外壳守护会每秒重拉一次外壳（外壳连不上
+  # 已经没了的合成器，只能刷 `Connect(NoCompositor)`），新旧两条会话链还会抢
+  # 同一个 DRM。改名后的半截状态就是这么来的——旧会话拿着旧 HOME 继续起桌面，
+  # 所有要写配置的应用（Chrome 第一个）全都静默失败。所以这里收干净再重来。
+  pkill -f '/usr/local/bin/aqua-shell-guard' 2>/dev/null
+  pkill -f '/usr/local/bin/aqua-shell' 2>/dev/null
+  pkill -f '/usr/local/bin/aqua-session' 2>/dev/null
+  sleep 0.3
+  exec /init
+fi
+# niri 活过 60 秒说明这次启动是好的：清掉失败计数，免得偶发一次崩溃
+# 就把后面几次启动的重试额度用光。
+if [ $((NIRI_END - NIRI_START)) -gt 60 ]; then
+  rm -f /run/aqua-boot-failures
+fi
+aqua_fail_screen "$NIRI_CODE"

@@ -1,0 +1,428 @@
+// Aqua DE 的 niri 配置。
+//
+// 分工：niri 负责合成上屏、多输出、层壳模糊、概览、截屏；
+// **窗口、标题栏、Dock、菜单栏、所有界面仍由 aqua-shell 自己画**。
+// 真实应用的 toplevel 由 niri 的 AquaDecor 外挂一条标题栏，客户端只供内容。
+//
+// 改名注意：layer-rule 只按 namespace 匹配，namespace 在
+// `crates/aqua-layer/src/lib.rs::namespaces` 与 `shell.rs::spec_for` 里；
+// 改名后这份文件里的正则要跟着改，否则模糊/圆角会静默失效。
+
+screenshot-path "~/Pictures/Screenshots/Screenshot %Y-%m-%d at %H.%M.%S.png"
+
+// 应用窗口优先用桌面环境的外挂标题栏：系统栏占窗口自己的 40px，客户端
+// 内容整体下移，不覆盖任何客户端像素。支持 xdg-decoration 的客户端收到
+// ServerSide；明确要 ClientSide 的应用（GPUI 的 ElyOffice、libadwaita/GTK4、
+// Firefox 等）保留自带标题栏，因此会看到「系统栏 + 应用栏」两条，但正文
+// 不会被遮住。GTK3 / Qt 由下方 environment{} 的 GTK_CSD=0 等开关压成
+// ServerSide，只剩系统一条。这是「所有应用外挂」的边界。
+prefer-no-csd
+
+// X11 应用：niri 检测到 xwayland-satellite 后自动建 X socket，并按需拉起。
+// 注意 Debian trixie 没有这个包，rootfs 里必须单独放二进制；缺它时 Steam/
+// 旧 Qt/Java 会报 “error spawning xwayland-satellite”。
+xwayland-satellite {
+    path "/usr/local/bin/xwayland-satellite"
+}
+
+// 首次启动的热键浮层会盖住桌面，不要
+hotkey-overlay {
+    skip-at-startup
+}
+
+input {
+    keyboard {
+        xkb {
+            // 美式布局；输入法由 aqua 的 IME 指示读 niri 的 KeyboardLayouts
+            layout "us"
+        }
+    }
+    // 触摸板按 macOS 触控板的手感配：
+    //   tap                 轻拍 = 左键（MacBook 没有独立按键）
+    //   clickfinger         两指点击 = 右键，三指点击 = 中键
+    //   drag + drag-lock    轻拍后按住可直接拖，双击后可锁定拖拽；
+    //                       这是 libinput 对 macOS「三指拖移」能做到的最近似效果
+    //   dwt                 打字时暂时禁用触控板，避免掌根误触
+    //   accel-profile       自适应加速，手感接近 macOS；嫌指针快就把 accel-speed 调回 0
+    //   pinch-sensitivity   捏合缩放交给客户端（浏览器/图片查看器），略调灵敏
+    // 虚拟机里看到的是 VMware 的 PS/2 鼠标，这一节不生效；真机笔记本触控板才走这里。
+    touchpad {
+        tap
+        tap-button-map "left-right-middle"
+        click-method "clickfinger"
+        natural-scroll
+        drag true
+        drag-lock
+        dwt
+        accel-profile "adaptive"
+        accel-speed 0.2
+        scroll-method "two-finger"
+        pinch-sensitivity 1.2
+    }
+}
+
+// 触摸板纯手势（Aqua 输入层，不需要键盘修饰键）：
+//   三指左右滑 → 焦点在列之间移动（一次手势一列）
+//   三指上下滑 → 切上一个 / 下一个工作区
+//   四指左右滑 → 把当前列往左 / 右挪一列
+//   四指上滑   → 打开概览（四指下滑关闭）
+//
+// 概览打开后（双指不再滚页面）：
+//   双指左右滑 → 选中左 / 右窗口
+//   双指上下滑 → 切上一个 / 下一个工作区
+//   双指捏合   → 缩放「所有工作区」视图（张开放大、收拢缩小）
+//
+// 下面 dnd-edge-* 只是拖拽到屏幕边缘时的触发区，调钝一点避免拖窗误触。
+gestures {
+    dnd-edge-view-scroll {
+        trigger-width 20
+        delay-ms 120
+        max-speed 1200
+    }
+    dnd-edge-workspace-switch {
+        trigger-height 40
+        delay-ms 120
+        max-speed 1200
+    }
+}
+
+layout {
+    // 平铺间距 0：外部窗口浮空，桌面留白由外壳画
+    gaps 0
+    background-color "#000000"
+    // 菜单栏的 34px 不再用 layer-shell 独占区：菜单栏是全透明表面，
+    // 占独占区会把壁纸挤到 34px 下面，顶部露出 background-color 黑条。
+    // 这里用 niri 的 strut 给窗口留出同样的 34px；壁纸仍铺满整块输出。
+    // 高度和 `aqua_theme::metrics::MENUBAR_HEIGHT` 必须一致。
+    struts {
+        top 34
+    }
+
+    focus-ring {
+        off
+    }
+    // 边框默认已经 off（appearance.rs 的 `Border::default`），照样写出来钉住
+    border {
+        off
+    }
+}
+
+// 首选分辨率：VMware 的 vmwgfx 输出名是 Virtual-1；不在这个连接器上时规则
+// 不匹配，niri 退回显示器首选模式，不会黑屏。
+//
+// `hot-corners { off }` **必须留着**：niri 的默认值是「左上角 1×1 像素触发概览」
+// （niri-config `gestures.hot_corners` 默认 off=false，且四角都没配时默认左上）。
+// 而 macOS 的左上角是苹果菜单——指针扫过去就蹦出 Mission Control，既不对，
+// 也是真机排查里「点标题栏莫名进概览」的真凶：VNC 校准把指针顶到 (0,0)。
+output "Virtual-1" {
+    mode "1600x900"
+    hot-corners {
+        off
+    }
+}
+
+// ── 快捷键：只有系统级、外壳不管的那几个交给 niri ───────────────────────
+binds {
+    // ⌘⇧3 全屏截到 screenshot-path
+    "Mod+Shift+3" { screenshot-screen; }
+    "Mod+Shift+4" { screenshot; }
+    // ⌘⇧5 窗口截屏
+    "Mod+Shift+5" { screenshot-window; }
+    // F3 = Mission Control（niri 概览）；进概览时外壳会把 Dock 收起
+    "F3" { toggle-overview; }
+    // F4 = 启动台；F11 = 显示桌面（再按一次放回）。两者都是外壳的全屏浮层
+    // / 桌面状态，niri 只负责把按键转给外壳的 IPC（真窗口聚焦时也收得到）。
+    "F4" { spawn "/usr/local/bin/aqua-shell" "--cmd" "launchpad"; }
+    "F11" { spawn "/usr/local/bin/aqua-shell" "--cmd" "show-desktop"; }
+    // ⌘↩ 开一个真实客户端（foot）。Dock 也能拉起外部程序，这里保留一个
+    // 键盘入口，方便没有鼠标时直接开终端。
+    "Mod+Return" { spawn "foot"; }
+    // ⌘Space / ⌃⌘Q：真实窗口聚焦时键盘归客户端，外壳收不到；交给正在跑的
+    // 外壳（`--cmd` 只是往 Unix socket 写一行，见 shell/aqua-shell/src/ipc.rs）。
+    // 外壳自己吃到键盘时走它内部快捷键，这两条不会重复触发。
+    "Mod+Space" { spawn "/usr/local/bin/aqua-shell" "--cmd" "spotlight"; }
+    // ⌃⌘Q 锁屏：真实窗口聚焦时 niri 收键，所以走外壳的 `--cmd lock`；
+    // 外壳自己吃到键盘时也走同一条命令，不会重复触发。
+    "Mod+Ctrl+Q" { spawn "/usr/local/bin/aqua-shell" "--cmd" "lock"; }
+    XF86PowerOff allow-when-locked=true { spawn "/usr/local/bin/aqua-shell" "--cmd" "sleep"; }
+    XF86Sleep allow-when-locked=true { spawn "/usr/local/bin/aqua-shell" "--cmd" "sleep"; }
+
+    // ⌘Tab / ⌘⇧Tab：真实窗口之间切到上一个 / 下一个。
+    //
+    // 外壳自己的 ⌘Tab 应用切换器只在键盘交给外壳时收得到（内置窗口在前、
+    // 或浮层打开）；真实窗口聚焦时按键归 niri，所以这条必须由合成器接住，
+    // 否则「焦点在 foot 里按 ⌘Tab 没反应」。
+    "Mod+Tab" { focus-window-previous; }
+
+    // 账户入口（OOBE 账户页、退出登录、用户与群组）已删除；锁屏/自动锁屏保留。
+
+    // 诊断：⌃⌥⌘V 跑一次键鼠注入验收（tools/aqua-verify-input）。VM 里验
+    // 媒体键 / 菜单点击用，结果写 /tmp/aqua-input-verify.log；脚本不在时静默跳过。
+    // **不能用 F12 系**：Ctrl+Alt+Fn 是内核的 VT 切换，niri 抢不到——当时
+    // ⌃⌥⌘F12 直接把桌面切到 VT12（1280x800），脚本一次都没跑起来。
+    "Mod+Ctrl+Alt+V" { spawn-sh "test -x /usr/local/bin/aqua-verify-input && /usr/local/bin/aqua-verify-input all"; }
+
+    // 媒体键/亮度键：和 niri 默认配置同一套命令，但必须写进 aqua 自己的
+    // config——这里不 include 默认配置。锁屏时也要能调，
+    // 否则盖着锁屏按音量键完全没反应。
+    // 媒体键 / 亮度键统一先交给外壳：`aqua-shell --cmd` 会更新外壳状态并弹 OSD，
+    // 再由外壳通过桥调用 wpctl / playerctl / brightnessctl。以前这里直接调
+    // wpctl，按键能改音量但屏幕上没有任何反馈，控制中心里的值也要等下一轮轮询
+    // 才对齐；ISO 没有声卡时更是「按了像没按」。
+    // `||` 后面的直连命令是兜底：外壳没在跑（崩溃 / 正在重启）时按键仍然有效。
+    XF86AudioRaiseVolume allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'volume up' || wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.1+ -l 1.0"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'volume down' || wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.1-"; }
+    XF86AudioMute allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'volume mute' || wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"; }
+    XF86AudioMicMute allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'mic mute' || wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"; }
+    XF86AudioPlay allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'media play-pause' || playerctl play-pause"; }
+    XF86AudioPause allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'media play-pause' || playerctl play-pause"; }
+    XF86AudioStop allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'media stop' || playerctl stop"; }
+    XF86AudioPrev allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'media prev' || playerctl previous"; }
+    XF86AudioNext allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'media next' || playerctl next"; }
+    XF86MonBrightnessUp allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'brightness up' || brightnessctl --class=backlight set +10%"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn-sh "/usr/local/bin/aqua-shell --cmd 'brightness down' || brightnessctl --class=backlight set 10%-"; }
+
+    // ── niri 原生窗口管理（只作用于真实 toplevel，不影响 layer 内置窗口）──
+    // 用 Mod+Alt 前缀，避开 Aqua 外壳的 ⌘H/⌘F/⌘Q/⌘V/⌘R 等 macOS 快捷键：
+    // niri 的 binds 是合成器级，命中后会先于客户端消费按键，直接用 Mod+H
+    // 会让访达/编辑器的 ⌘H、⌘F 失效。
+    // 本块是「Alt 可用」时的键位；VMware 里 Alt 可能被宿主吞掉，触控板手势见 gestures。
+    Mod+Alt+H { focus-column-left; }
+    Mod+Alt+L { focus-column-right; }
+    Mod+Alt+J { focus-window-down; }
+    Mod+Alt+K { focus-window-up; }
+    Mod+Alt+Shift+H { move-column-left; }
+    Mod+Alt+Shift+L { move-column-right; }
+    Mod+Alt+Shift+J { move-window-down; }
+    Mod+Alt+Shift+K { move-window-up; }
+    Mod+Alt+Home { focus-column-first; }
+    Mod+Alt+End { focus-column-last; }
+    Mod+Alt+R { switch-preset-column-width; }
+    Mod+Alt+F { maximize-column; }
+    Mod+Alt+Shift+F { fullscreen-window; }
+    Mod+Alt+V { toggle-window-floating; }
+    Mod+Alt+C { center-column; }
+    Mod+Alt+Comma { consume-window-into-column; }
+    Mod+Alt+Period { expel-window-from-column; }
+    Mod+Alt+Q { close-window; }
+    Mod+Alt+O { toggle-overview; }
+    Mod+Alt+Page_Up { focus-workspace-up; }
+    Mod+Alt+Page_Down { focus-workspace-down; }
+    Mod+Alt+Shift+Page_Up { move-column-to-workspace-up; }
+    Mod+Alt+Shift+Page_Down { move-column-to-workspace-down; }
+    Mod+Alt+1 { focus-workspace 1; }
+    Mod+Alt+2 { focus-workspace 2; }
+    Mod+Alt+3 { focus-workspace 3; }
+    Mod+Alt+4 { focus-workspace 4; }
+    Mod+Alt+5 { focus-workspace 5; }
+    Mod+Alt+Shift+1 { move-column-to-workspace 1; }
+    Mod+Alt+Shift+2 { move-column-to-workspace 2; }
+    Mod+Alt+Shift+3 { move-column-to-workspace 3; }
+    Mod+Alt+Shift+4 { move-column-to-workspace 4; }
+    Mod+Alt+Shift+5 { move-column-to-workspace 5; }
+    Mod+Alt+Ctrl+1 { move-window-to-workspace 1; }
+    Mod+Alt+Ctrl+2 { move-window-to-workspace 2; }
+    Mod+Alt+Ctrl+3 { move-window-to-workspace 3; }
+    Mod+Alt+Ctrl+4 { move-window-to-workspace 4; }
+    Mod+Alt+Ctrl+5 { move-window-to-workspace 5; }
+    Mod+Alt+Tab { focus-workspace-previous; }
+    Mod+Alt+Shift+R { switch-preset-column-width-back; }
+    Mod+Alt+Minus { set-column-width "-10%"; }
+    Mod+Alt+Equal { set-column-width "+10%"; }
+    Mod+Alt+Shift+Minus { set-window-height "-10%"; }
+    Mod+Alt+Shift+Equal { set-window-height "+10%"; }
+    Mod+Alt+Ctrl+R { reset-window-height; }
+    Mod+Alt+Shift+T { toggle-column-tabbed-display; }
+    Mod+Alt+Ctrl+C { center-visible-columns; }
+    Mod+Alt+Shift+M { maximize-window-to-edges; }
+    Mod+Alt+Ctrl+Left { focus-monitor-left; }
+    Mod+Alt+Ctrl+Right { focus-monitor-right; }
+    Mod+Alt+Ctrl+Up { focus-monitor-up; }
+    Mod+Alt+Ctrl+Down { focus-monitor-down; }
+    Mod+Alt+Ctrl+Shift+Left { move-column-to-monitor-left; }
+    Mod+Alt+Ctrl+Shift+Right { move-column-to-monitor-right; }
+    Mod+Alt+Ctrl+Shift+Up { move-column-to-monitor-up; }
+    Mod+Alt+Ctrl+Shift+Down { move-column-to-monitor-down; }
+    Mod+Alt+T { spawn "foot"; }
+    Mod+Alt+Slash { show-hotkey-overlay; }
+}
+
+switch-events {
+    lid-close { spawn "/usr/local/bin/aqua-shell" "--cmd" "sleep"; }
+}
+
+
+// ── 层壳玻璃：只有菜单栏吃模糊 ──────────────────────────────────────────
+// niri 的 `background-effect` 和 `shadow` 都按**整块表面矩形**算，所以只能给
+// 「表面 == 内容」的层开。现在只有菜单栏符合：1600×34，没有外扩。
+//
+// 通知/菜单/控制中心不匹配：卡片外面还有一圈透明投影边距（bleed 40/40/40/48），
+// 模糊会把边距糊成磨砂方块；而且通知表面顶到屏幕边，会把菜单栏右半条状态图标
+// 一起糊没。窗口（aqua-window）也不匹配：它自绘圆角/投影，走规则会让合成器
+// 每帧重算 blur region，反而比自绘抖。
+//
+// **Dock 绝不能开**：它的表面比玻璃条大一圈（左右各 40、上 40、下 48——“放大”
+// 时图标要往上长），1458×147 的整块表面一模糊，就在玻璃条上方糊出一张压在窗口
+// 上的磨砂卡片（真机：窗口下半截被盖住）；`shadow` 还会在菜单栏下发一条
+// 15px 的深色横带。Dock 的玻璃和投影都由外壳自己在表面里画。
+//
+// 菜单栏现在是全透明表面，不再需要合成器模糊：niri 的 background-effect
+// 会按整块表面矩形处理透明像素，透明表面叠上模糊后会变成一条黑带。
+// 这里只保留全局 blur 参数（其他规则若以后要用），但不再给 aqua-menubar
+// 开 background-effect。
+blur {
+    passes 4
+    offset 4
+}
+
+// 壁纸保持普通 Background 层：菜单栏不再占独占区后，它自然铺满整块输出。
+// 不要再给 aqua-wallpaper 开 place-within-backdrop——那会把壁纸放进 overview
+// 的 backdrop，普通工作区反而只剩 background-color 的黑底。
+
+// ── 外部真实窗口（如果在这个桌面里跑）──────────────────────────────────
+// 与 aqua 自绘的窗口无关：aqua 的窗口是 layer surface，不受 window-rule 约束。
+//
+// 平铺窗口不投影：40px softness + 6px spread 在 vmwgfx / 浅色壁纸上会变成一圈
+// 很宽的灰边，用户看成了「四周残影」；而且平铺时窗口彼此贴边，阴影本来也会被
+// 邻居压住，白算一遍模糊。窗口圆角和屏幕分隔改由 AquaDecor 标题栏与 16px 裁切承担。
+window-rule {
+    match app-id=r#".*"#
+    // 真实窗口交给 niri 的平铺/列管理；内置 layer 窗口不受这条规则影响。
+    // 需要 macOS 式自由摆放时，对单扇窗口按 ⌘⌥V 切成浮动。
+    open-floating false
+    geometry-corner-radius 16
+    clip-to-geometry true
+    shadow {
+        off
+    }
+}
+
+// 浮动窗口单独给一层浅阴影。
+//
+// macOS 里「浮在上面」是靠投影表达的：设置里的确认弹窗、访达的独立窗口、
+// ⌘⌥V 浮起来的窗口，没有投影就和底下的窗口糊在一起，层级读不出来。
+// 参数取小（18px softness、18% 黑、y 偏 6）：只在窗口四周压出一道软边，
+// 不会像之前那样在浅色壁纸上摊开成一圈灰带。
+window-rule {
+    match is-floating=true
+    shadow {
+        on
+        softness 18
+        spread 2
+        offset x=0 y=6
+        color "#0000002e"
+    }
+}
+
+// 画中画/播放器这类小窗不适合进平铺列，保持浮动。
+window-rule {
+    match title=r#"^(Picture-in-Picture|画中画)$"#
+    open-floating true
+}
+window-rule {
+    match app-id=r#"^(mpv|vlc|org\.videolan\.vlc)$"#
+    open-floating true
+}
+
+// ── 真实窗口自带 CSD 的问题 ──────────────────────────────────────────────
+// 合成器画不画系统栏，现在由 `aqua_decor::reserve_for()` 按窗口自己协商到的
+// decoration 决定：明确要 ClientSide 的客户端（GTK4 / libadwaita、Firefox、
+// Electron、GPUI）不叠系统栏——它们自己那条就是唯一一条标题栏，双标题栏没有了；
+// 没声明 decoration 或要 ServerSide 的窗口照旧拿系统栏。
+//
+// 下面这两个变量是另一条路：让 GTK3 / Qt 这些本来会要 CSD 的客户端改口要 SSD，
+// 于是它们也能拿到 Aqua 的红绿灯。GTK4 / Firefox 没有对应开关，走上面的撤栏。
+// 想回退成「所有窗口都加系统栏」（双栏），设 `AQUA_CSD_BAR=1`。
+environment {
+    GTK_CSD "0"
+    QT_WAYLAND_DISABLE_WINDOWDECORATION "1"
+    // 语言 / 时区**不写在这里**。它们有两个来源，都轮不到 config.kdl：
+    //   ① 开机默认值：`tools/_init_niri_live` 顶部从 /etc/localtime 与
+    //      /etc/default/locale 读出来，随 setpriv env 传给 niri 进程；
+    //   ② 向导选择：OOBE 写完 /etc/localtime、/etc/default/locale 后让整个
+    //      会话 relogin（/run/user/1000/aqua-relogin → exec /init），新 niri
+    //      带着新值起来。
+    // 为什么不能钉在这里：niri 的 environment{} 对 spawn 出来的子进程是**覆盖**
+    // 语义，此前的 `LANG "C.UTF-8"` 就把 /init 的 zh_CN 盖成了 C（真机
+    // `locale` 全套 C.UTF-8、`date` 出英文）。写死一行，向导选什么都会被它盖掉。
+}
+
+// ── 动画：窗口几何类全部关掉 ───────────────────────────────────────────
+// `window-movement` 默认是一条 spring（stiffness 800、damping 1）。外壳给真实窗口
+// 挪位置是发 `MoveFloatingWindow`，在 niri 眼里那只是"**目标**"——窗口会一帧帧
+// 滑过去，而我们那条 Overlay 标题栏改 margin 是立刻到位。两边不同步，就出现
+// "框在前面、窗口在后面追"的错觉（真机用户原话："拖动的窗口怎么在下面"），
+// 追赶途中的中间帧在 vmwgfx 上还常常没被干净重绘，留下旧位置的窗口副本（残影）。
+// 关掉之后窗口每次 IPC 都精确跳位：框和窗口同一帧对齐，也没有中间帧可残留。
+// `window-resize` 同理（双击标题栏最大化时，外壳的框是瞬间改尺寸的）。
+//
+// 开合（window-open / window-close）也一起关：真实窗口开合本来就是硬切，
+// 内置窗口也没有开合动画，关掉后整台桌面的窗口行为统一。
+//
+// 真机白条的根因不在动画时长，而在 **framebuffer 里旧几何没人擦**：
+// 从干净桌面点 Dock 终端，niri 先按临时几何（约 514 宽、x=609）画了一帧
+// AquaDecor 标题栏，foot 随后定尺寸为 700×540、位置 (450,197)。旧标题栏
+// 不在新窗口元素的 bounds 里，damage tracker 不会把那一块并进来，于是
+// 40px 白条留在终端首行后面，直到 foot 自己重绘到那一格才消失。
+// 只关动画、open/resize/close 守卫、bar_ready 守卫都试过，没用；
+// 现在在 Tile 尺寸跳变且动画为瞬时的时候，下一帧强塞一个全屏 ExtraDamage，
+// 让整屏重绘一次，旧标题栏被彻底盖掉，真机白条消失。
+animations {
+    // 窗口几何动画仍关：AquaDecor 的标题栏是外壳按 IPC 瞬时改 margin 的，
+    // 让 niri 把窗口几何做 spring 会出现“框先到、窗口在后面追”和白条残影。
+    // 但工作区/视口/概览这类不涉及 AquaDecor 几何的动画可以开，给操作反馈。
+    window-movement {
+        off
+    }
+    window-resize {
+        off
+    }
+    window-open {
+        duration-ms 140
+        curve "ease-out-expo"
+    }
+    window-close {
+        duration-ms 120
+        curve "ease-out-quad"
+    }
+    workspace-switch {
+        duration-ms 220
+        curve "ease-out-expo"
+    }
+    horizontal-view-movement {
+        duration-ms 180
+        curve "ease-out-expo"
+    }
+    overview-open-close {
+        duration-ms 200
+        curve "ease-out-quad"
+    }
+}
+
+// ── 会话：起外壳守护，崩了退避重启，连续崩 5 次就停 ─────────────────────
+// 以前是 `while :; do aqua-shell --layer-shell; sleep 1; done`：外壳一启动就
+// panic 时会 1 秒一次地无限重启，串口刷满、CPU 白烧，stderr 也没落到
+// /tmp/aqua-shell.log。守护脚本见 tools/aqua-shell-guard。
+//
+// 现在统一走 `aqua-session`：它读 /run/aqua/session-mode ——
+// `oobe` 起首次开机向导（跑完自己 exec 成守护 + 桌面外壳），其余一律桌面。
+spawn-sh-at-startup "/usr/local/bin/aqua-session"
+
+// ── 驱动兜底：等这一帧真的画完，再排队下一帧 ─────────────────────────────
+// vmwgfx（VMware）上 niri 会刷 "Fence ... released with pending signals!"，
+// 意思是上一帧的缓冲区还没画完就被复用：屏幕上会留下旧的叠放/旧位置，
+// 看起来就像「拖动结束后窗口钻到别的窗口下面」。开这个选项每帧等 fence，
+// 慢一点，但看到的一定是完整的一帧。
+debug {
+    // Aqua 的 `/init` 不是 logind 会话实例，niri 的 `is_session_instance`
+    // 为 false；不打开这个开关，DisplayConfig / ScreenCast 等 D-Bus
+    // 接口根本不会注册（ScreenCast 就是这样返回 ServiceUnknown）。
+    // 这个 ISO 是单用户 live 桌面，显式把接口开出来。
+    dbus-interfaces-in-non-session-instances
+    wait-for-frame-completion-before-queueing
+    // vmwgfx + direct scanout 的组合下，窗口内容会被扫到独立 plane 上，
+    // 主平面停在旧 framebuffer；Tile 里那次全屏 ExtraDamage 也盖不到
+    // 旧标题栏。关掉 direct scanout，所有窗口都走合成，全屏重绘才真正
+    // 落到同一张 framebuffer 上（真机白条消失的关键之一）。
+    disable-direct-scanout
+}

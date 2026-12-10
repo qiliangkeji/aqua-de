@@ -1,0 +1,11 @@
+#%PAM-1.0
+# Aqua DE 的固定 PAM 服务名：锁屏、解锁、改密码都走 /etc/pam.d/aqua，
+# 不再按 hyprlock/swaylock/system-auth/login/su 逐个猜（14.6）。
+#
+# 故意只保留 pam_unix 四段：Live 镜像不一定装了 pam_faillock / pam_gnome_keyring，
+# 引用缺失模块会让 PAM 直接失败，锁屏就再也解不开。失败次数与冷却由
+# aqua-shell 自己记账（27.4），这里只做认证与改密。
+auth       required   pam_unix.so
+account    required   pam_unix.so
+password   required   pam_unix.so
+session    required   pam_unix.so

@@ -1,0 +1,48 @@
+[package]
+name = "aqua-shell"
+description = "Aqua DE 外壳（iced 0.15）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aqua-shell"
+path = "src/main.rs"
+
+[dependencies]
+iced.workspace = true
+aqua-theme.workspace = true
+aqua-ui.workspace = true
+# --shot 走 layer surface 的渲染路径（UiRuntime + Canvas），所以是正经依赖
+aqua-layer = { path = "../../crates/aqua-layer" }
+# niri 的 IPC：概览/键盘布局/输出。Windows 上 spawn() 只是返回 None，
+# 协议解析的测试照常在 Windows 上跑。
+aqua-niri = { path = "../aqua-niri" }
+# 服务层（音量/网络/电池/媒体）：Linux 上真跑，Windows 上 spawn() 返回 None，
+# 控制中心退回设计稿里的静态值。
+aqua-bridge = { path = "../../crates/aqua-bridge" }
+chrono = "0.4"
+# 系统剪贴板：layer 运行时不跑 iced 的 executor，剪贴板请求由宿主用 arboard
+# 直接兑现（Wayland 走 wlr-data-control，Windows 走 Win32）。
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+# 截图标注要读像素、写 PNG；照片编辑器还要原地旋转/裁剪 GIF、WebP、BMP、TIFF。
+# iced 已带 image，这里直接用它解这些格式（HEIC/RAW 不在 image 的能力范围内）。
+resvg = { version = "0.48", default-features = false, features = ["svgz", "raster-images"] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "tiff",
+] }
+# 预览纯文本：UTF-8 之外还要认 UTF-16 和 GBK/GB18030（中文文本很常见）。
+encoding_rs = "0.8"
+# 文件选择器把门户的 MIME 过滤器按扩展名推断成具体类型；只做后缀映射，
+# 不拉整套 libmagic。
+mime_guess = "2"
+# Emoji 选择器直接 include 服务层的 emoji.json，避免再维护一份列表
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 启动应用前用 access(2) 判断家目录能不能写（见 config::home_write_problem）。
+libc = "0.2"

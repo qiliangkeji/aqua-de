@@ -1,0 +1,10 @@
+[package]
+name = "aqua-ui"
+description = "Aqua DE 外壳组件：菜单栏 / Dock / 浮层 / 窗口"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced.workspace = true
+aqua-theme.workspace = true

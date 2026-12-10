@@ -1,0 +1,61 @@
+#!/bin/sh
+# 以 root 身份创建一个本地用户；只由 pkexec 调用，密码从 stdin 读一行。
+#
+#   printf '%s\n' "$password" | pkexec /usr/local/bin/aqua-useradd <name>
+#
+# 这是「加用户」半截：live ISO 的 /home 与 /etc 都在 initramfs，
+# 新用户只在本次启动有效；切用户 / 持久化不在本脚本范围内。
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "必须由 root 运行" >&2
+  exit 1
+fi
+
+name=${1:-}
+case "$name" in
+  ""|root|*[!a-z0-9_-]*|[!a-z]*)
+    echo "用户名不合法：只允许小写字母开头，后接小写字母、数字、_ 或 -" >&2
+    exit 2
+    ;;
+esac
+if [ "${#name}" -gt 32 ]; then
+  echo "用户名太长（最多 32 个字符）" >&2
+  exit 2
+fi
+if id "$name" >/dev/null 2>&1; then
+  echo "用户已存在：$name" >&2
+  exit 3
+fi
+
+IFS= read -r password || true
+if [ "${#password}" -lt 8 ]; then
+  echo "密码至少 8 个字符" >&2
+  exit 4
+fi
+
+# 只加存在的组：seat 是 seatd 的授权组，audio/video/render/input 给设备，
+# plugdev/netdev 给移动盘与网络；不给 sudo，新用户默认不是管理员。
+groups=""
+for group in seat audio video render input plugdev netdev users; do
+  if getent group "$group" >/dev/null 2>&1; then
+    groups="${groups}${groups:+,}$group"
+  fi
+done
+
+if [ -n "$groups" ]; then
+  useradd -m -s /bin/bash -G "$groups" "$name"
+else
+  useradd -m -s /bin/bash "$name"
+fi
+printf '%s:%s\n' "$name" "$password" | chpasswd
+
+home=$(getent passwd "$name" | cut -d: -f6)
+if [ -n "$home" ] && [ -d "$home" ]; then
+  for dir in Desktop Documents Downloads Music Pictures Pictures/Screenshots Videos Public Templates .config .local/share .cache; do
+    mkdir -p "$home/$dir"
+  done
+  chown -R "$name:$name" "$home"
+fi
+
+echo "created $name"

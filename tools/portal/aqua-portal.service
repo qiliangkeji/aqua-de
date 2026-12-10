@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.aqua
+Exec=/usr/local/bin/aqua-portal

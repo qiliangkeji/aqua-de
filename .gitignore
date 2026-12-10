@@ -1,0 +1,66 @@
+# Rust 构建产物（根、ustan、niri 各自的 target）
+target/
+
+# 构建/同步用的临时包与镜像产物
+*.tgz
+*.tar.gz
+*.iso
+/iso/
+/.tmp-*
+
+# 运行时与调试日志（events-sample.log 是 aqua-layer README 引用的证据，保留）
+*.log
+!crates/aqua-layer/events-sample.log
+*.bmp
+/screenshots/
+
+# 生成的状态文件
+.genoffice-assets.json
+
+# 编辑器 / 操作系统杂项
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Rust 备份文件
+*.rs.bk
+
+# Rust 工具链 / 性能分析产物
+rust-project.json
+*.profraw
+*.profdata
+perf.data*
+
+# 测试快照与覆盖率（*.snap 是 niri 的测试基准，保留；只忽略待确认快照）
+*.snap.new
+*.snap.pending
+/coverage/
+lcov.info
+tarpaulin-report.html
+cobertura.xml
+
+# 环境变量与本地密钥（示例文件保留）
+.env
+.env.*
+!.env.example
+
+# 打包 / 中间输出目录（构建脚本写到 /build，这里防误提交到仓库内）
+/dist/
+/build/
+/out/
+/result/
+
+# 编辑器与缓存补充
+*.code-workspace
+*.swo
+.cache/
+
+# 通用临时 / 备份 / 冲突残留
+*.tmp
+*.temp
+*.bak
+*.rej

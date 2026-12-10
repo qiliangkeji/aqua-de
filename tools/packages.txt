@@ -1,0 +1,102 @@
+# 一行一个包，`#` 开头是注释。rootfs-base.sh 用它 debootstrap 出干净 rootfs；
+# mk-iso.sh 的 rootfs-*.sh 只负责装“包管理器之外的二进制/配置”，不再各处零散
+# apt install。新增后端时先加到这里，再改对应 rootfs-*.sh。
+# 分组只是给人看的，debootstrap 会一次装完。
+
+# —— 系统与构建基础 ——
+systemd
+udev
+cryptsetup
+dbus
+dbus-x11
+seatd
+polkitd
+pkexec
+sudo
+bash
+coreutils
+util-linux
+kmod
+procps
+psmisc
+ca-certificates
+curl
+# 更新包是 tar.gz；Live 救援环境里 tar 不一定有，显式装上。
+tar
+
+# —— 图形栈 ——
+mesa-utils
+libgl1-mesa-dri
+libglx-mesa0
+libegl1
+libgles2
+libvulkan1
+mesa-vulkan-drivers
+libwayland-client0
+libwayland-server0
+wayland-protocols
+libxkbcommon0
+xkb-data
+fonts-noto-cjk
+fonts-noto-color-emoji
+fontconfig
+
+# —— 桌面日常（对应设置页/控制中心的后端） ——
+foot
+brightnessctl
+network-manager
+bluez
+bluez-tools
+upower
+power-profiles-daemon
+playerctl
+sane-utils
+libsane1
+gvfs
+gvfs-backends
+xdg-utils
+xdg-user-dirs
+poppler-utils
+grim
+slurp
+wl-clipboard
+cliphist
+pipewire
+pipewire-pulse
+wireplumber
+# pam-auth-update 是 libpam-runtime 里的命令，不是独立包；装运行时即可。
+libpam-runtime
+libpam-modules
+tzdata
+chrony
+cups
+cups-client
+cups-filters
+avahi-daemon
+
+# —— 输入法 ——
+fcitx5
+fcitx5-chinese-addons
+fcitx5-frontend-gtk3
+fcitx5-frontend-qt5
+
+# —— 多媒体/解码 ——
+ffmpeg
+gstreamer1.0-plugins-base
+gstreamer1.0-plugins-good
+gstreamer1.0-libav
+
+# —— 软件包安装器（ustan）——
+# ustan-gui 是 GTK4 + libadwaita 应用，外壳自己不用 GTK，这几项漏了就是
+# 「双击 .deb 没反应」（动态链接器找不到 libgtk-4.so.1）。
+libgtk-4-1
+libadwaita-1-0
+# MIME/desktop 数据库：xdg-open 按它选默认应用，右键「打开方式」按它列应用。
+# chroot 里没有会话，mk-iso 装完会手动 update-mime-database / update-desktop-database。
+shared-mime-info
+desktop-file-utils
+hicolor-icon-theme
+adwaita-icon-theme
+
+# —— 固件 ——
+firmware-linux-free

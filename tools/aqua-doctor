@@ -1,0 +1,154 @@
+#   aqua-doctor            # 人读
+#   aqua-doctor --quiet    # 只输出 FAIL 行，退出码非 0 表示有缺口
+# 检查的是「后端命令 / D-Bus 服务 / 关键文件 / 权限基线」，不启动任何东西。
+# 设置页「关于本机 → 诊断」和这个脚本看同一批后端；发布前跑它当冒烟。
+set -u
+
+QUIET=0
+[ "${1:-}" = "--quiet" ] && QUIET=1
+
+FAIL=0
+ok() { [ "$QUIET" = 1 ] || printf '  ok    %s\n' "$1"; }
+bad() {
+  FAIL=$((FAIL + 1))
+  printf '  FAIL  %s（%s）\n' "$1" "$2"
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+
+section() { [ "$QUIET" = 1 ] || printf '\n[%s]\n' "$1"; }
+
+section "核心二进制"
+for bin in /usr/local/bin/niri /usr/local/bin/aqua-shell /usr/local/bin/aqua-portal \
+           /usr/local/bin/aqua-session /usr/local/bin/aqua-mountd /usr/local/bin/aqua-useradd; do
+  if [ -x "$bin" ]; then ok "$bin"; else bad "$bin" "文件缺失或不可执行"; fi
+done
+
+section "存储"
+if [ -r /run/aqua/storage ]; then
+  storage=$(cat /run/aqua/storage 2>/dev/null || echo unknown)
+  case "$storage" in
+    persistent)
+      label=$(cat /run/aqua/state-label 2>/dev/null)
+      dev=$(cat /run/aqua/state-device 2>/dev/null)
+      ok "persistent（数据盘 ${dev:-自动识别}${label:+（$label）}：/etc、/var、已装软件和家目录都持久）"
+      ;;
+    volatile)
+      bad "volatile：本次是显式 RAM/off 会话（默认严格模式不会这样启动），重启后改动会全部还原" \
+        "接一块 ext4 数据盘再重启；卷标不限。默认模式没有数据盘会停在救援 shell，不会用内存盘"
+      ;;
+    *)
+      bad "/run/aqua/storage 内容无法识别：$storage" "不认识就按内存盘处理"
+      ;;
+  esac
+else
+  bad "/run/aqua/storage 缺失" "不是 Aqua 会话（开发机/Windows），无法判断持久化模式"
+fi
+
+section "PAM / 会话"
+if [ -f /etc/pam.d/aqua ]; then ok "/etc/pam.d/aqua"; else bad "/etc/pam.d/aqua" "锁屏认证会退回猜服务名"; fi
+if grep -q '^auth' /etc/pam.d/aqua 2>/dev/null; then ok "pam.d/aqua 有 auth 段"; else bad "pam.d/aqua" "缺 auth 段"; fi
+
+section "终端 / 输入"
+for cmd in foot fcitx5; do
+  if have "$cmd"; then ok "$cmd"; else bad "$cmd" "终端/输入法不可用"; fi
+done
+
+section "网络 / 蓝牙 / 电源"
+for cmd in nmcli bluetoothctl upower powerprofilesctl brightnessctl; do
+  if have "$cmd"; then ok "$cmd"; else bad "$cmd" "对应设置页只有空壳"; fi
+done
+
+section "多媒体"
+for cmd in playerctl wpctl pactl; do
+  if have "$cmd"; then ok "$cmd"; else bad "$cmd" "声音/媒体键不可用"; fi
+done
+for cmd in grim slurp wl-copy cliphist; do
+  if have "$cmd"; then ok "$cmd"; else bad "$cmd" "截图/剪贴板不可用"; fi
+done
+
+section "录屏"
+if have gpu-screen-recorder; then
+  ok "gpu-screen-recorder（支持暂停/双路音频）"
+elif have wl-screenrec; then
+  ok "wl-screenrec（支持暂停）"
+elif have wf-recorder; then
+  ok "wf-recorder（能录，但不支持暂停/双路音频）"
+else
+  bad "录屏后端" "gpu-screen-recorder / wl-screenrec / wf-recorder 都没有，控制中心录屏按钮是灰的"
+fi
+
+section "打印 / 扫描"
+for cmd in lpstat lp scanimage; do
+  if have "$cmd"; then ok "$cmd"; else bad "$cmd" "打印/扫描不可用"; fi
+done
+if [ -f /usr/share/dbus-1/system-services/org.freedesktop.ColorManager.service ] \
+   || [ -f /usr/share/dbus-1/system-services/org.cups.cupsd.service ]; then
+  ok "CUPS D-Bus 服务"
+else
+  [ "$QUIET" = 1 ] || printf '  warn  CUPS D-Bus 服务未注册（cupsd 仍可由 /init 直接拉起）\n'
+fi
+
+section "时间 / 证书"
+for cmd in chronyc timedatectl; do
+  if have "$cmd"; then ok "$cmd"; else bad "$cmd" "NTP 设置无法生效"; fi
+done
+if [ -s /etc/machine-id ] && grep -Eq '^[0-9a-f]{32}$' /etc/machine-id; then
+  ok "machine-id"
+else
+  bad "/etc/machine-id" "缺失或格式不对，dbus 会拒绝启动"
+fi
+
+section "权限基线（27.3）"
+check_mode() {
+  path=$1
+  [ -e "$path" ] || return 0
+  mode=$(stat -c %a "$path" 2>/dev/null || echo '?')
+  case "$mode" in
+    666|777|776|667) bad "$path 权限 $mode" "世界可写，任意应用可键盘记录/注入" ;;
+    *) ok "$path 权限 $mode" ;;
+  esac
+}
+for dev in /dev/input/event0 /dev/uinput /dev/kmsg /dev/ttyS0; do check_mode "$dev"; done
+if [ -d /run/aqua ]; then
+  mode=$(stat -c %a /run/aqua)
+  case "$mode" in
+    777|776|766) bad "/run/aqua 权限 $mode" "普通应用能改 session-mode" ;;
+    *) ok "/run/aqua 权限 $mode" ;;
+  esac
+fi
+
+section "外观下发"
+for f in /usr/share/glib-2.0/schemas/org.gnome.desktop.interface.gschema.xml \
+         /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.aqua.service; do
+  if [ -e "$f" ]; then ok "$f"; else bad "$f" "主题/portal 配置缺失"; fi
+done
+
+section "系统更新"
+for cmd in curl tar; do
+  if have "$cmd"; then ok "$cmd"; else bad "$cmd" "检查更新 / 装更新包会失败"; fi
+done
+if [ -f /etc/aqua-build ]; then
+  ok "/etc/aqua-build（$(sed -n 's/^AQUA_VERSION=//p' /etc/aqua-build | head -n 1)）"
+else
+  bad "/etc/aqua-build" "版本号会退回编译期常量，关于本机会显示错的版本"
+fi
+if [ -f /etc/aqua/update.conf ] || [ -f "$HOME/.config/aqua-de/update.conf" ]; then
+  if grep -qs '^[[:space:]]*manifest_url=.\+' /etc/aqua/update.conf \
+     "$HOME/.config/aqua-de/update.conf"; then
+    ok "已配置更新服务器"
+  else
+    [ "$QUIET" = 1 ] || printf '  warn  更新服务器没配（设置 → 软件更新里填），不会自动检查\n'
+  fi
+else
+  [ "$QUIET" = 1 ] || printf '  warn  /etc/aqua/update.conf 缺失，用内置默认（不检查）\n'
+fi
+if [ -d /var/lib/aqua/rollback ] && [ -n "$(ls -A /var/lib/aqua/rollback 2>/dev/null)" ]; then
+  ok "有可回滚的更新（/var/lib/aqua/rollback）"
+fi
+
+if [ "$FAIL" -eq 0 ]; then
+  [ "$QUIET" = 1 ] || printf '\n全部检查通过（aqua-doctor）\n'
+  exit 0
+fi
+printf '\naqua-doctor：%s 项缺口\n' "$FAIL" >&2
+exit 1

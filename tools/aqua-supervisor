@@ -1,0 +1,311 @@
+# 目标：不再让 NetworkManager / cupsd / pipewire 这类“起一次就不管”的服务
+# 崩了以后一直不可用。每个服务一个循环：
+#   - 崩溃后指数退避 1/2/4/8/16/30 秒重启，最多 5 次；
+#   - 连续稳定 60 秒就把失败计数清零，偶发一崩不继承旧账；
+#   - 日志 1MB × 3 轮转，落在 /var/log/aqua（系统）或
+#     ~/.local/state/aqua/logs（会话）；
+#   - 每次失败写一份崩溃报告（退出码 + 最近 100 行），最多留 20 份；
+#   - 正常退出（exit 0）不拉起，避免把“用户主动停掉”当成崩溃。
+# 用法：
+#   aqua-supervisor --system  [--config /usr/local/share/aqua/services-system.conf]
+#   aqua-supervisor --session [--config /usr/local/share/aqua/services-session.conf]
+#   aqua-supervisor --portals [--config /usr/local/share/aqua/services-portal.conf]
+#   aqua-supervisor --self-test
+# 配置文件一行一个服务，`#` 开头是注释，格式：
+#   name|command with args
+# command 由 `bash -c` 执行，可以使用环境变量；但不要写交互式命令。
+
+set -u
+
+MODE=
+CONFIG=
+SELF_TEST=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --system) MODE=system ;;
+        --session) MODE=session ;;
+        --portals) MODE=portals ;;
+        --config) shift; CONFIG=${1:-} ;;
+        --self-test) SELF_TEST=1 ;;
+        -h|--help)
+            sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "aqua-supervisor: 未知参数 $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+MAX_RESTARTS=${AQUA_SUPERVISOR_MAX_RESTARTS:-5}
+STABLE_SECONDS=${AQUA_SUPERVISOR_STABLE_SECONDS:-60}
+LOG_MAX_BYTES=${AQUA_SUPERVISOR_LOG_MAX_BYTES:-1048576}
+LOG_KEEP=${AQUA_SUPERVISOR_LOG_KEEP:-3}
+CRASH_KEEP=${AQUA_SUPERVISOR_CRASH_KEEP:-20}
+
+# ── 自检：不碰真实服务，用临时配置跑一个必然崩 3 次再稳定的假服务 ──
+if [ "$SELF_TEST" = 1 ]; then
+    TMP=$(mktemp -d "${TMPDIR:-/tmp}/aqua-supervisor-test.XXXXXX") || exit 1
+    trap 'rm -rf "$TMP"' EXIT INT TERM
+    cat >"$TMP/services.conf" <<EOF
+flaky|/bin/sh -c 'n=\$(cat "\$0" 2>/dev/null || echo 0); n=\$((n+1)); echo \$n >"\$0"; echo "attempt \$n" >&2; [ \$n -lt 3 ] && exit 7; exec sleep 30' "$TMP/count"
+good|exec sleep 30
+EOF
+    AQUA_SUPERVISOR_STABLE_SECONDS=1 \
+    AQUA_SUPERVISOR_LOG_DIR="$TMP/logs" \
+    AQUA_SUPERVISOR_RUN_DIR="$TMP/run" \
+    AQUA_SUPERVISOR_MAX_RESTARTS=5 \
+        "$0" --session --config "$TMP/services.conf" &
+    sup=$!
+    sleep 8
+    kill "$sup" 2>/dev/null || true
+    wait "$sup" 2>/dev/null || true
+
+    fail=0
+    [ -s "$TMP/logs/flaky.log" ] || { echo "self-test: flaky.log 没生成" >&2; fail=1; }
+    grep -q 'attempt 3' "$TMP/logs/flaky.log" 2>/dev/null || { echo "self-test: flaky 没有重启到第 3 次" >&2; fail=1; }
+    [ -s "$TMP/logs/good.log" ] || { echo "self-test: good.log 没生成" >&2; fail=1; }
+    [ -s "$TMP/run/status.tsv" ] || { echo "self-test: status.tsv 没生成" >&2; fail=1; }
+    if [ "$fail" = 0 ]; then
+        echo "aqua-supervisor self-test: ok"
+        exit 0
+    fi
+    echo "aqua-supervisor self-test: FAILED" >&2
+    exit 1
+fi
+
+if [ -z "$MODE" ]; then
+    echo "aqua-supervisor: 需要 --system / --session / --portals" >&2
+    exit 2
+fi
+
+if [ -z "$CONFIG" ]; then
+    case "$MODE" in
+        system) CONFIG=/usr/local/share/aqua/services-system.conf ;;
+        session) CONFIG=/usr/local/share/aqua/services-session.conf ;;
+        portals) CONFIG=/usr/local/share/aqua/services-portal.conf ;;
+    esac
+fi
+
+if [ ! -r "$CONFIG" ]; then
+    echo "aqua-supervisor: 读不到配置 $CONFIG" >&2
+    exit 1
+fi
+
+if [ "$MODE" = system ]; then
+    LOG_DIR=${AQUA_SUPERVISOR_LOG_DIR:-/var/log/aqua}
+    RUN_DIR=${AQUA_SUPERVISOR_RUN_DIR:-/run/aqua/supervisor}
+else
+    STATE_HOME=${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}
+    LOG_DIR=${AQUA_SUPERVISOR_LOG_DIR:-$STATE_HOME/aqua/logs}
+    RUN_DIR=${AQUA_SUPERVISOR_RUN_DIR:-${XDG_RUNTIME_DIR:-/tmp}/aqua-supervisor}
+fi
+
+mkdir -p "$LOG_DIR" "$LOG_DIR/crashes" "$RUN_DIR" 2>/dev/null || {
+    echo "aqua-supervisor: 建不了 $LOG_DIR / $RUN_DIR" >&2
+    exit 1
+}
+
+# 单实例：relogin 会重复执行 /init 里的启动段，不能让第二个 supervisor
+# 把同一批服务再起一遍。flock 在 util-linux 里，和 seatd 同一个包。
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$RUN_DIR/$MODE.lock" || exit 1
+    if ! flock -n 9; then
+        echo "aqua-supervisor: 已有 $MODE supervisor 在跑，退出" >&2
+        exit 0
+    fi
+fi
+
+echo $$ >"$RUN_DIR/supervisor.pid" 2>/dev/null || true
+
+log_event() {
+    printf '%s [supervisor] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" \
+        >>"$LOG_DIR/supervisor.log" 2>/dev/null || true
+}
+
+status() {
+    # 追加式状态，最后一条为准；读取方 tail 一下即可，不需要锁。
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$(date '+%s' 2>/dev/null)" "$1" "$2" "${3:-0}" "${4:-}" \
+        >>"$RUN_DIR/status.tsv" 2>/dev/null || true
+}
+
+rotate_log() {
+    local file=$1
+    local size
+    size=$(wc -c <"$file" 2>/dev/null || echo 0)
+    if [ "${size:-0}" -lt "$LOG_MAX_BYTES" ]; then
+        return 0
+    fi
+    local i=$((LOG_KEEP - 1))
+    while [ "$i" -ge 1 ]; do
+        [ -f "$file.$i" ] && mv -f "$file.$i" "$file.$((i + 1))" 2>/dev/null || true
+        i=$((i - 1))
+    done
+    mv -f "$file" "$file.1" 2>/dev/null || true
+    : >"$file"
+}
+
+write_crash() {
+    local name=$1 code=$2 attempt=$3
+    local stamp file
+    stamp=$(date '+%Y%m%d-%H%M%S' 2>/dev/null)
+    file="$LOG_DIR/crashes/$name-$stamp-$attempt.log"
+    {
+        echo "service: $name"
+        echo "exit: $code"
+        echo "attempt: $attempt"
+        echo "time: $(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+        echo "--- last 100 lines ---"
+        tail -n 100 "$LOG_DIR/$name.log" 2>/dev/null || true
+    } >"$file" 2>/dev/null || true
+
+    # 只留最近 N 份，别让一个崩溃循环把磁盘写满。
+    local old
+    old=$(ls -1t "$LOG_DIR/crashes/$name-"*.log 2>/dev/null | tail -n +$((CRASH_KEEP + 1)) || true)
+    [ -n "$old" ] && printf '%s\n' "$old" | while IFS= read -r path; do rm -f "$path" 2>/dev/null || true; done
+}
+
+# 每个服务一个子 shell；主进程等所有子 shell，收到 TERM/INT 时一起收。
+PIDS=()
+cleanup() {
+    touch "$RUN_DIR/stop" 2>/dev/null || true
+    local pid
+    for pid in "${PIDS[@]:-}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+run_service() {
+    local name=$1
+    local cmd=$2
+    local log="$LOG_DIR/$name.log"
+    local failures=0
+    local restarts=0
+
+    : >>"$log" 2>/dev/null || {
+        log_event "$name: 日志不可写，跳过"
+        return 1
+    }
+
+    while [ ! -e "$RUN_DIR/stop" ]; do
+        rotate_log "$log"
+
+        # 命令的第一段不存在就明确记一笔，不要每秒 exec 失败刷屏。
+        local first=${cmd%% *}
+        if [ ! -x "$first" ] && ! command -v "$first" >/dev/null 2>&1; then
+            log_event "$name: 找不到 $first，未启动"
+            status "$name" missing 0 "$first"
+            return 0
+        fi
+
+        local started ended ran code
+        started=$(date '+%s' 2>/dev/null || echo 0)
+        printf '\n===== %s start %s =====\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$name" >>"$log" 2>/dev/null
+        bash -c "$cmd" >>"$log" 2>&1 &
+        local child=$!
+        echo "$child" >"$RUN_DIR/$name.pid" 2>/dev/null || true
+        status "$name" running "$restarts" "$child"
+
+        wait "$child"
+        code=$?
+        ended=$(date '+%s' 2>/dev/null || echo 0)
+        ran=$((ended - started))
+        rm -f "$RUN_DIR/$name.pid" 2>/dev/null || true
+
+        if [ -e "$RUN_DIR/stop" ]; then
+            status "$name" stopped "$restarts" "$code"
+            return 0
+        fi
+
+        if [ "$code" -eq 0 ]; then
+            log_event "$name: 正常退出（跑了 ${ran}s），按约定不再拉起"
+            status "$name" exited "$restarts" 0
+            return 0
+        fi
+
+        # 稳定跑满 60 秒后偶发一崩，不继承之前的失败计数。
+        if [ "$ran" -ge "$STABLE_SECONDS" ]; then
+            failures=0
+        fi
+
+        failures=$((failures + 1))
+        write_crash "$name" "$code" "$failures"
+
+        if [ "$failures" -gt "$MAX_RESTARTS" ]; then
+            log_event "$name: 连续失败 $failures 次（最后一次 $code），放弃重启；见 crashes/"
+            status "$name" failed "$restarts" "$code"
+            return 1
+        fi
+
+        local delay=1 i=1
+        while [ "$i" -lt "$failures" ]; do
+            delay=$((delay * 2))
+            i=$((i + 1))
+        done
+        [ "$delay" -gt 30 ] && delay=30
+
+        restarts=$((restarts + 1))
+        log_event "$name: 退出码 $code（跑了 ${ran}s），${delay}s 后第 ${restarts} 次重启"
+        status "$name" backoff "$restarts" "$code"
+
+        # sleep 分成 0.5 秒一片，收到 stop 能及时退出。
+        local slept=0
+        while [ "$slept" -lt "$delay" ] && [ ! -e "$RUN_DIR/stop" ]; do
+            sleep 0.5 2>/dev/null || sleep 1
+            slept=$((slept + 1))
+        done
+    done
+    status "$name" stopped "$restarts" 0
+    return 0
+}
+
+log_event "启动 $MODE supervisor，配置 $CONFIG"
+
+# 先读完配置再起服务：配置文件写坏时宁可一个都不起，也不要起一半。
+SERVICES=()
+while IFS= read -r line; do
+    line=${line%$'\r'}
+    case "$line" in
+        ''|'#'*) continue ;;
+    esac
+    name=${line%%|*}
+    cmd=${line#*|}
+    if [ -z "$name" ] || [ "$cmd" = "$line" ] || [ -z "$cmd" ]; then
+        log_event "跳过坏行：$line"
+        continue
+    fi
+    SERVICES+=("$name|$cmd")
+done <"$CONFIG"
+
+if [ "${#SERVICES[@]}" -eq 0 ]; then
+    log_event "配置里没有服务"
+    exit 1
+fi
+
+# 依赖顺序由配置文件的行序决定：dbus 已在 /init 起好，随后
+# polkit → NetworkManager / cupsd / chronyd；会话则是 pipewire → wireplumber
+# → pipewire-pulse。每个服务间隔 0.5s 起，避免同时抢总线。
+for entry in "${SERVICES[@]}"; do
+    name=${entry%%|*}
+    cmd=${entry#*|}
+    run_service "$name" "$cmd" &
+    PIDS+=("$!")
+    sleep 0.5 2>/dev/null || true
+done
+
+# 任何一个服务放弃重启时不杀其它服务：NetworkManager 死了不该连带 cupsd。
+# 主进程只负责等，退出码取第一个失败的，方便 /init 日志里看出来。
+rc=0
+for pid in "${PIDS[@]}"; do
+    wait "$pid" 2>/dev/null || rc=1
+done
+
+log_event "所有服务子进程结束，supervisor 退出（rc=$rc）"
+exit "$rc"

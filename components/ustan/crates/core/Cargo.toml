@@ -1,0 +1,26 @@
+[package]
+name = "ustan-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+simple-locale = { git = "https://github.com/tarilka0gg/simple-locale", tag = "v0.1.0" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "1"
+tar = "0.4"
+flate2 = "1"
+ruzstd = "0.8"
+backhand = { version = "0.25.5", features = ["lzo"] }
+ureq = { version = "2", features = ["json"] }
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+serde_json = "1"
+bzip2 = "0.6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+serde_yaml = "0.9"
+sevenz-rust = { version = "0.6", default-features = false, features = ["compress"] }
+liblzma = { version = "0.4", default-features = false }
+memmap2 = "0.9"
+sha3 = "0.10"

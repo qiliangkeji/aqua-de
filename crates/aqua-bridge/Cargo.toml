@@ -1,0 +1,15 @@
+[package]
+name = "aqua-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "服务层 → 外壳的桥：把 aqua-services 的轮询/命令翻成 iced 能用的事件流"
+
+# 桥本身只有「节流 + 类型转换」，两个平台都能编；真正的服务调用在 linux.rs。
+[dependencies]
+aqua-services.workspace = true
+serde.workspace = true
+serde_json = "1"
+# 应用菜单发现是异步的：桥主循环不能为一次 D-Bus 查询停住，超时也要能放弃。
+tokio.workspace = true

@@ -1,0 +1,32 @@
+[package]
+name = "aqua-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Capsule 的服务层（音频/网络/电源/通知/托盘/剪贴板/日历…），Linux only"
+
+# 目录与 runtime：跨平台，Windows 上的空壳也要（`config_dir()` / `tokio_handle()`）。
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+dirs.workspace = true
+serde.workspace = true
+
+# 服务层全是 Linux 的东西（D-Bus / PAM / wpctl / gpu-screen-recorder / wayland）。
+# Windows 上这些模块整个 cfg 掉，只为让 `cargo test --workspace` 还能跑。
+[target.'cfg(target_os = "linux")'.dependencies]
+futures.workspace = true
+chrono.workspace = true
+toml.workspace = true
+serde_json = "1.0"
+zbus = { version = "5.18.0", default-features = false, features = ["tokio"] }
+ksni = { version = "0.3.6", features = ["tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+sha2 = "0.10"
+image = "0.25"
+arc-swap = "1.7"
+libc = "0.2.189"
+fend-core = "1.5.8"
+wayland-client = "0.31"
+pam-sys = "0.5.6"

@@ -1,0 +1,17 @@
+[package]
+name = "aqua-indexd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Aqua DE 的 Spotlight 索引守护进程（缺口 1.1）：inotify + SQLite，覆盖整个家目录与用户加进来的盘"
+
+[[bin]]
+name = "aqua-indexd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+inotify = "0.10"
+dirs.workspace = true

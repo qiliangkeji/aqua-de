@@ -1,0 +1,17 @@
+== aqua-layer input ==
+painted 0 size=(1280, 34) input=1 rects
+painted 1 size=(400, 160) input=1 rects
+READY（菜单栏只认 x∈[20,200)，浮层 y∈[120,280) 整块可点）
+  [ 1759ms] PointerEnter { surface: 0, x: 100.0, y: 20.0 }
+  [ 2059ms] PointerLeave { surface: 0 }
+  [ 2359ms] PointerEnter { surface: 1, x: 200.0, y: 40.0 }
+  [ 2959ms] PointerButton { surface: 1, x: 200.0, y: 40.0, button: Left, state: Pressed, serial: 445 }
+  [ 3019ms] PointerButton { surface: 1, x: 200.0, y: 40.0, button: Left, state: Released, serial: 446 }
+  [ 3820ms] PointerLeave { surface: 1 }
+  [ 4257ms] FocusEnter { surface: 1 }
+  [ 4257ms] ModifiersChanged { modifiers: Modifiers { shift: false, ctrl: false, alt: false, logo: false, caps_lock: false, num_lock: false } }
+  [ 4648ms] Key { surface: 1, code: 1, keysym: 111, text: Some("o"), state: Pressed, modifiers: Modifiers { shift: false, ctrl: false, alt: false, logo: false, caps_lock: false, num_lock: false } }
+  [ 4650ms] Key { surface: 1, code: 1, keysym: 111, text: None, state: Released, modifiers: Modifiers { shift: false, ctrl: false, alt: false, logo: false, caps_lock: false, num_lock: false } }
+  [ 4652ms] Key { surface: 1, code: 2, keysym: 107, text: Some("k"), state: Pressed, modifiers: Modifiers { shift: false, ctrl: false, alt: false, logo: false, caps_lock: false, num_lock: false } }
+  [ 4654ms] Key { surface: 1, code: 2, keysym: 107, text: None, state: Released, modifiers: Modifiers { shift: false, ctrl: false, alt: false, logo: false, caps_lock: false, num_lock: false } }
+  [ 4657ms] FocusLeave { surface: 1 }

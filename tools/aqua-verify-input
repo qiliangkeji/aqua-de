@@ -1,0 +1,273 @@
+#!/bin/bash
+# Aqua DE「键鼠真的能到合成器」验收（VM 侧证据）。
+#
+# 背景：VMware VNC 注入 XF86 媒体键没有事件进 niri，指针还会漂移，所以这两条
+# P0 一直只能等真机。niri 同时导出 zwp_virtual_keyboard_v1 与
+# zwlr_virtual_pointer_v1；wtype / wlrctl 直接在 guest 里发按键与**相对**指针
+# 位移（和物理鼠标同一条输入路径），不受 VNC 影响。
+#
+# 用法（在 live 会话里，aqua 身份）：
+#   aqua-verify-input # 全部
+#   aqua-verify-input media # 媒体键 / 亮度键（zwp_virtual_keyboard）+ OSD 截图
+#   aqua-verify-input kernel # 同上，但按键从 /dev/uinput 的内核键盘进来
+#                                # ——libinput / niri 眼里和物理键盘同一条路
+#   aqua-verify-input pointer # 菜单栏点击（Apple 菜单 → 关于本机）
+#
+# 退出码：0 = 全过；1 = 有失败；2 = 环境不满足（没有 wayland / 没有注入工具）。
+# 日志：/tmp/aqua-input-verify.log；截图：/tmp/aqua-verify-*.png
+
+set -u
+LOG=/tmp/aqua-input-verify.log
+: > "$LOG"
+
+say() {
+  echo "$@" | tee -a "$LOG"
+  # 从快捷键触发时没有终端：把结论搬到串口（仅测试启动项
+  # `aqua.test_hooks=1` 会放开 /dev/ttyS0；正式镜像写不进去是预期行为），
+  # 这样宿主机不用进桌面就能看结果。
+  if [ -w /dev/ttyS0 ]; then
+    echo "[aqua-verify] $*" >> /dev/ttyS0 2>/dev/null || true
+  fi
+}
+ok=1
+failed=0
+skipped=0
+
+pass() { say "PASS  $*"; }
+fail() { say "FAIL  $*"; failed=$((failed + 1)); ok=0; }
+skip() { say "SKIP  $*"; skipped=$((skipped + 1)); }
+
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/1000}
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+# 从 foot 里手工跑时没有 WAYLAND_DISPLAY；按 socket 猜一个（niri 通常 wayland-1）。
+# niri 给子进程的可能是绝对路径，也接受 basename，两种都归一化。
+wl_path=""
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  case "$WAYLAND_DISPLAY" in
+    /*) wl_path=$WAYLAND_DISPLAY ;;
+    *) wl_path=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ;;
+  esac
+  [ -S "$wl_path" ] || wl_path=""
+fi
+if [ -z "$wl_path" ]; then
+  for s in "$XDG_RUNTIME_DIR"/wayland-*; do
+    [ -S "$s" ] || continue
+    wl_path=$s
+    WAYLAND_DISPLAY=$(basename "$s")
+    break
+  done
+fi
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}"
+
+say "=== Aqua 键鼠注入验收 $(date -u '+%Y-%m-%dT%H:%M:%SZ') ==="
+say "wayland=${wl_path:-none} runtime=$XDG_RUNTIME_DIR"
+
+if [ -z "$wl_path" ] || [ ! -S "$wl_path" ]; then
+  say "没有 Wayland socket，无法注入"
+  exit 2
+fi
+mode=${1:-all}
+# kernel 模式只用 /dev/uinput，不依赖 wtype / wlrctl（老 rootfs 上也能跑）。
+if [ "$mode" != kernel ]; then
+  for tool in wtype wlrctl; do
+    command -v "$tool" >/dev/null 2>&1 || { say "缺 $tool（rootfs-input.sh 没装进镜像）"; exit 2; }
+  done
+fi
+
+# ── 工具：读当前默认输出的音量（0..100）──────────────────────────────────
+# 会话里是 PipeWire：wpctl 是首选（外壳自己的桥接也走 wpctl）。pactl 只在
+# 有 pipewire-pulse 时才通，VM 里没装，之前就是它导致「没有默认 sink」误跳过。
+sink_volume() {
+  if command -v wpctl >/dev/null 2>&1; then
+    wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null \
+      | awk '{printf "%d", $2 * 100 + 0.5; exit}'
+  elif command -v pactl >/dev/null 2>&1; then
+    pactl get-sink-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null \
+      | head -1 | grep -o '[0-9]\+%' | head -1 | tr -d '%'
+  fi
+}
+
+# 外壳自己的状态（`--cmd state` 现在带 volume / muted / brightness）。
+# 断言读这一份：按键有没有到外壳，和音频后端是否真的改了，是两件事。
+shell_field() {
+  /usr/local/bin/aqua-shell --cmd state 2>/dev/null \
+    | grep -o "$1=[^ ]*" | head -1 | cut -d= -f2
+}
+
+gt() { awk "BEGIN{exit !($1 > $2)}" 2>/dev/null; }
+
+# 两条按键通道：
+#   wtype ——zwp_virtual_keyboard_v1，合成器内部直接喂键盘（绕开 libinput）
+#   uinput ——/dev/uinput 造一块内核键盘，libinput/niri 认不出它和物理键盘的区别
+# 后者才是 想证明的那条路；前者留着做对照。
+press_key() {
+  case "$1" in
+    wtype) wtype -k "$2" ;;
+    uinput) /usr/local/bin/aqua-uinject key "$2" ;;
+  esac
+}
+
+kernel_ready() {
+  if [ ! -x /usr/local/bin/aqua-uinject ]; then
+    say "缺 aqua-uinject（mk-iso.sh 没装进 rootfs）"
+    return 1
+  fi
+  if [ ! -e /dev/uinput ]; then
+    say "没有 /dev/uinput（内核没编 uinput 或 /init 没 modprobe）"
+    return 1
+  fi
+  return 0
+}
+
+# ── 媒体键：音量 ────────────────────────────────────────────────────────
+media_volume() {
+  local via=${1:-wtype}
+  if ! command -v wpctl >/dev/null 2>&1 && ! command -v pactl >/dev/null 2>&1; then
+    skip "媒体键($via)：wpctl / pactl 都没有"
+    return
+  fi
+  command -v awk >/dev/null 2>&1 || { skip "媒体键($via)：没有 awk"; return; }
+  local before after p_before p_after
+  # 先压两档，保证「再上调」一定有变化（原来正好 100% 时按上调看不出）。
+  /usr/local/bin/aqua-shell --cmd 'volume down' >/dev/null 2>&1
+  /usr/local/bin/aqua-shell --cmd 'volume down' >/dev/null 2>&1
+  sleep 0.2
+  before=$(shell_field volume)
+  p_before=$(sink_volume)
+  if [ -z "$before" ]; then
+    skip "媒体键($via)：拿不到外壳状态（aqua-shell 没在跑？）"
+    return
+  fi
+  press_key "$via" XF86AudioRaiseVolume
+  sleep 0.6
+  grim /tmp/aqua-verify-media-$via.png >/dev/null 2>&1
+  after=$(shell_field volume)
+  p_after=$(sink_volume)
+  if [ -n "$after" ] && gt "$after" "$before"; then
+    pass "媒体键($via) XF86AudioRaiseVolume：外壳音量 $before → $after（sink ${p_before:-?}% → ${p_after:-?}%，OSD 截图 /tmp/aqua-verify-media-$via.png）"
+  else
+    fail "媒体键($via) XF86AudioRaiseVolume：外壳音量 ${before:-?} → ${after:-?}（按键没到外壳或绑定没生效）"
+  fi
+  # 静音切换：值不变，muted 标志翻转。
+  local m_before m_after
+  m_before=$(shell_field muted)
+  press_key "$via" XF86AudioMute
+  sleep 0.6
+  m_after=$(shell_field muted)
+  if [ -n "$m_after" ] && [ "$m_before" != "$m_after" ]; then
+    pass "媒体键($via) XF86AudioMute：muted ${m_before} → ${m_after}"
+  else
+    fail "媒体键($via) XF86AudioMute：muted 没有翻转（${m_before:-?}）"
+  fi
+  press_key "$via" XF86AudioMute
+  if command -v wpctl >/dev/null 2>&1; then
+    wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5 >/dev/null 2>&1
+  elif command -v pactl >/dev/null 2>&1; then
+    pactl set-sink-volume @DEFAULT_AUDIO_SINK@ 50% >/dev/null 2>&1
+  fi
+}
+
+# ── 媒体键：亮度（VM 没有背光，服务层把值记在 /tmp/aqua-brightness）────────
+media_brightness() {
+  local via=${1:-wtype}
+  local before after memo_before memo_after
+  before=$(shell_field brightness)
+  if [ -z "$before" ]; then
+    skip "亮度键($via)：拿不到外壳状态"
+    return
+  fi
+  /usr/local/bin/aqua-shell --cmd 'brightness down' >/dev/null 2>&1
+  /usr/local/bin/aqua-shell --cmd 'brightness down' >/dev/null 2>&1
+  sleep 0.3
+  before=$(shell_field brightness)
+  memo_before=$(cat /tmp/aqua-brightness 2>/dev/null)
+  press_key "$via" XF86MonBrightnessUp
+  sleep 0.6
+  after=$(shell_field brightness)
+  memo_after=$(cat /tmp/aqua-brightness 2>/dev/null)
+  if [ -n "$after" ] && gt "$after" "$before"; then
+    pass "亮度键($via) XF86MonBrightnessUp：外壳亮度 $before → $after（/tmp/aqua-brightness ${memo_before:-?} → ${memo_after:-?}）"
+  else
+    fail "亮度键($via) XF86MonBrightnessUp：外壳亮度 ${before:-?} → ${after:-?}"
+  fi
+  press_key "$via" XF86MonBrightnessDown
+}
+
+# ── 指针：Apple 菜单 → 关于本机（点开一个内置窗口就算链路通）──────────────
+pointer_menu() {
+  local apple_x=${AQUA_APPLE_X:-16} apple_y=${AQUA_APPLE_Y:-17}
+  # 下拉面板：y = 菜单栏 34 + 4（`surfaces.rs::scene` 的 MENUBAR_HEIGHT + 4），
+  # 再加面板 padding 5 与首行 24 的一半 → 中心约 55；x 落在首行文字左侧即可。
+  local about_x=${AQUA_ABOUT_X:-70} about_y=${AQUA_ABOUT_Y:-55}
+  local before after
+  before=$(/usr/local/bin/aqua-shell --cmd state 2>/dev/null | sed -n 's/.*windows=\([0-9]*\).*/\1/p')
+  [ -n "$before" ] || before=0
+
+  # wlrctl 只有相对位移；先撞左上角把坐标归零（合成器会把越界增量裁掉），
+  # 再走绝对目标。这样不依赖上一次指针停在哪。
+  wlrctl pointer move -4000 -4000 >/dev/null 2>&1
+  wlrctl pointer move "$apple_x" "$apple_y" >/dev/null 2>&1
+  sleep 0.3
+  wlrctl pointer click left >/dev/null 2>&1
+  sleep 0.5
+  grim /tmp/aqua-verify-menu.png >/dev/null 2>&1
+
+  # 菜单第一项「关于本机」
+  wlrctl pointer move "$((about_x - apple_x))" "$((about_y - apple_y))" >/dev/null 2>&1
+  sleep 0.3
+  wlrctl pointer click left >/dev/null 2>&1
+  sleep 0.8
+  grim /tmp/aqua-verify-about.png >/dev/null 2>&1
+
+  after=$(/usr/local/bin/aqua-shell --cmd state 2>/dev/null | sed -n 's/.*windows=\([0-9]*\).*/\1/p')
+  [ -n "$after" ] || after=0
+  if [ "$after" -gt "$before" ]; then
+    pass "指针点击：Apple 菜单 → 关于本机，内置窗口 ${before} → ${after}（截图 /tmp/aqua-verify-about.png）"
+    # 关于窗口是内置静态窗口，Esc 关不掉（`--cmd close` 对它无效），留在屏幕上
+    # 不影响后续用例；连跑两次时窗口数仍会 +1，断言依然成立。
+  else
+    fail "指针点击：Apple 菜单 → 关于本机，内置窗口 ${before} → ${after}（菜单没收到点击？）"
+  fi
+}
+
+case "$mode" in
+  media)
+    media_volume wtype
+    media_brightness wtype
+    ;;
+  kernel)
+    if ! kernel_ready; then
+      say "内核输入通道不可用，跳过"
+      exit 2
+    fi
+    media_volume uinput
+    media_brightness uinput
+    ;;
+  pointer)
+    pointer_menu
+    ;;
+  all)
+    media_volume wtype
+    media_brightness wtype
+    # 的正题：内核设备 → libinput → niri → 外壳，和物理键盘同一条路。
+    if kernel_ready; then
+      media_volume uinput
+      media_brightness uinput
+    else
+      skip "内核输入通道：aqua-uinject / /dev/uinput 不可用"
+    fi
+    pointer_menu
+    ;;
+  *)
+    say "用法：$0 [all|media|kernel|pointer]"
+    exit 2
+    ;;
+esac
+
+say "=== 结果：失败 $failed 项，跳过 $skipped 项 ==="
+if [ "$ok" = 1 ]; then
+  say "OK"
+  exit 0
+fi
+exit 1

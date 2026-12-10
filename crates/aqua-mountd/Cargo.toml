@@ -1,0 +1,15 @@
+[package]
+name = "aqua-mountd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Aqua DE 的可移动介质自动挂载守护进程"
+
+[[bin]]
+name = "aqua-mountd"
+path = "src/main.rs"
+
+[lib]
+name = "aqua_mountd"
+path = "src/lib.rs"

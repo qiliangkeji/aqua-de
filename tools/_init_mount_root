@@ -1,0 +1,485 @@
+#!/bin/busybox sh
+# ─────────────────────────────────────────────────────────────────────────────
+# Aqua DE 第一段 init（跑在 initramfs 里，PID 1）：
+#   挂 ISO → loop 挂 rootfs.squashfs → 自动找 ext4 数据盘当 overlay 上层
+#   （没有就退回 tmpfs）→ 合成 → chroot 到新根 → exec /init（第二段）。
+#
+# 系统只有一种形态：**ISO 启动就是正式系统**，没有「安装到磁盘」这一步，
+# 也没有 `/etc/aqua/installed` 这类安装标记。持久化落在自动探测到的
+# ext4 数据盘/分区（卷标不限；AQUA* 优先）上：
+#   · 已经初始化的 Aqua 盘：overlay 在 /.aqua-overlay，家目录在 /home/<用户>；
+#   · 普通数据盘：Aqua 只用盘内的 /.aqua-state/（upper/work/home），盘根原有
+#     文件一个都不动；
+#   · 系统盘（有 /etc+usr、os-release 或 /boot 内核）自动跳过，避免写到
+#     另一个已安装系统里；
+#   · 默认**不允许**退回内存盘：没有可写 ext4 数据盘就停在救援 shell，
+#     不会让人在“看起来正常、重启全还原”的桌面上继续改东西；
+#     排障/首次分区时用 `aqua.state=ram` 显式允许内存会话。
+#
+# 内核参数：
+#   aqua.state=off     忽略数据盘，本次完全跑在内存里（排障用）
+#   aqua.state.dev=/dev/sdX  只认这块设备（自动探测选错时用）
+#   aqua.state=reset   清掉状态盘上的 overlay 上层回到出厂状态（换了新 ISO、
+#                      旧上层压住新文件时用它；家目录不动）
+#
+# 为什么拆成两段：
+#   以前整棵 rootfs（3 GB）就是 initramfs，GRUB 要让 BIOS 按字节读 1.3 GB、
+#   内核再全解进内存，开机要几分钟，内存还被钉死 3 GB。现在 initramfs 只有
+#   busybox + 十来个存储模块（~20 MB），真正的系统在 squashfs 上按需读。
+#
+# 边界（改之前先读）：
+#   · 这一段只能假设 initramfs 里有的东西：busybox applet、/loadmods 列出的
+#     模块。没有 /usr、没有 udev、没有 plymouth ——别在这里调它们。
+#   · **不要**在这里起 Plymouth：/usr/sbin/plymouthd 在 squashfs 里，chroot
+#     之后才存在；第二段 /init 会自己起，顺序不能挪（见 _init_niri_live 注释）。
+#   · 本脚本不会被 re-exec：relogin / 失败重试都发生在第二段，那时 /init 已经
+#     是 squashfs 里那份了，所以这里不需要"只挂一次"的幂等守卫。
+#   · 旧根保留在 /.oldroot（不卸），loop 设备与 ISO 挂载都还引用着它。
+# ─────────────────────────────────────────────────────────────────────────────
+set -u
+export PATH=/bin:/sbin
+export HOME=/
+
+VOLID=${AQUA_VOLID:-AQUA_DE}
+SQFS_REL=live/rootfs.squashfs
+# 状态盘不再要求某个固定卷标：枚举所有 ext4 盘/分区，跳过看起来像系统盘的
+# （有 /etc/os-release、/etc/debian_version 或 /boot/vmlinuz），优先用已经
+# 有 Aqua 标记（.aqua-overlay / .aqua-state）的盘，其次用普通数据盘。
+# 普通数据盘不会被动盘根：Aqua 的数据放在盘内的 .aqua-state 子目录里。
+# 需要固定到某块设备时，内核参数加 `aqua.state.dev=/dev/sdb`；`aqua.state=off`
+# 仍然表示本次不持久化，`aqua.state=reset` 清 Aqua 自己的 overlay 上层。
+
+log() { echo "aqua-initrd: $*" >&9 2>/dev/null; }
+
+# ── 基础文件系统 ─────────────────────────────────────────────────────────────
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+
+if [ -c /dev/ttyS0 ]; then
+  exec 9>/dev/ttyS0 2>/dev/null || exec 9>/dev/null
+else
+  exec 9>/dev/null
+fi
+log "=== AQUA INITRAMFS $(date -u 2>/dev/null) ==="
+
+# 状态盘开关。必须在 /proc 挂上之后读 /proc/cmdline。
+STATE_OPT=""
+STATE_DEV=""
+for arg in $(cat /proc/cmdline 2>/dev/null); do
+  case "$arg" in
+    aqua.state.dev=*) STATE_DEV=${arg#aqua.state.dev=} ;;
+    aqua.state=*) STATE_OPT=${arg#aqua.state=} ;;
+  esac
+done
+log "state: ${STATE_OPT:-auto}${STATE_DEV:+ dev=$STATE_DEV}"
+
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null
+# /run 必须是独立 tmpfs：第二段 /init 往 /run 写会话标记（session-mode、
+# aqua-setup-done、user/1000/…），这些要跨 relogin 的 exec /init 活着。
+mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null
+# 兜底可写层单独一个 tmpfs（/overlay），不放在 /run 里、也不放在 rootfs 上：
+#   · 单独挂载 = 独立设备，switch_root 清旧根时会跳过它，不会把 upper 删掉；
+#   · 放 rootfs 上的话，它和老根同设备，清根时会被当成垃圾一起删（危险）。
+#   · 也不能塞进 /run：/run 之后要整个搬进新根，overlay 引用着它不好收场。
+# 有状态盘时这一层用不上（upper/work 改到盘上），留着只是兜底。
+mount -t tmpfs -o mode=0755 tmpfs /overlay 2>/dev/null
+mkdir -p /iso /rootfs /state /overlay/upper /overlay/work /newroot /tmp
+
+# ── 存储 / 文件系统模块 ──────────────────────────────────────────────────────
+# /loadmods 是构建时按 modprobe --show-depends 的依赖顺序烧进来的（见
+# tools/mk-initramfs.sh）。用 insmod 逐条加载，不依赖 depmod/modprobe，
+# 也不用 udev：devtmpfs 会在模块注册设备时自己建 /dev/sr0、/dev/loop0。
+if [ -r /loadmods ]; then
+  while read -r rel; do
+    [ -n "$rel" ] || continue
+    [ -f "/$rel" ] || continue
+    insmod "/$rel" 2>/dev/null || true
+  done < /loadmods
+fi
+[ -e /dev/loop0 ] || mknod /dev/loop0 b 7 0 2>/dev/null || true
+
+# ── 找启动介质 ───────────────────────────────────────────────────────────────
+# 不用 blkid：这一版 busybox 没编 blkid，mount 也不支持 -L。ISO9660 的卷标
+# 就在主卷描述符里（第 16 扇区偏移 40，32 字节空格补齐），直接读就够。
+read_label() {
+  dd if="$1" bs=2048 skip=16 count=1 2>/dev/null \
+    | dd bs=1 skip=40 count=32 2>/dev/null \
+    | tr -d '\000' | sed 's/[[:space:]]*$//'
+}
+
+find_media() {
+  for dev in /dev/sr0 /dev/sr1 /dev/sr2 \
+             /dev/sd? /dev/sd?? /dev/vd? /dev/vd?? /dev/hd?; do
+    [ -b "$dev" ] || continue
+    [ "$(read_label "$dev")" = "$VOLID" ] && { echo "$dev"; return 0; }
+  done
+  return 1
+}
+
+# ext4 的卷标在超级块里：偏移 1024 的超级块，s_volume_name 位于 +120，
+# 16 字节、不足补 NUL。busybox 没有 blkid，mount 也不支持 -L，直接读。
+read_ext4_label() {
+  dd if="$1" bs=1024 skip=1 count=1 2>/dev/null \
+    | dd bs=1 skip=120 count=16 2>/dev/null \
+    | tr -d '\000'
+}
+
+# 状态盘既可能是分区，也可能是一整块盘（VM 里挂第二块盘最常见），两种都扫。
+ext4_devices() {
+  for dev in /dev/sd? /dev/sd?[0-9]* /dev/vd? /dev/vd?[0-9]* \
+             /dev/xvd? /dev/xvd?[0-9]* \
+             /dev/nvme*n? /dev/nvme*n*p* \
+             /dev/mmcblk? /dev/mmcblk?p*; do
+    [ -b "$dev" ] && echo "$dev"
+  done
+}
+
+# 探测所有 ext4 盘：跳过系统盘（有 /etc/os-release、/etc/debian_version 或
+# /boot/vmlinuz），优先选已有 Aqua 标记的盘；普通数据盘只记成 fallback，
+# 后面用 .aqua-state 子目录，绝不搬它的盘根文件。
+# 结果写到两个临时文件：设备|布局|卷标（布局 = root / sub）。
+probe_state_disks() {
+  : > /tmp/aqua-state-preferred
+  : > /tmp/aqua-state-fallback
+  [ -f /tmp/aqua-state-failed ] || : > /tmp/aqua-state-failed
+  for dev in $(ext4_devices); do
+    if grep -qx "$dev" /tmp/aqua-state-failed 2>/dev/null; then
+      log "state: 跳过 $dev（本次启动已经试过但挂不上）"
+      continue
+    fi
+    label=$(read_ext4_label "$dev")
+    if ! mount -t ext4 -o ro,noload "$dev" /state 2>/dev/null; then
+      # 强制断电后日志需要恢复：只读挂载一次（ext4 会回放日志），
+      # 只用来判断这块盘是谁，随后立刻卸载。
+      mount -t ext4 -o ro "$dev" /state 2>/dev/null || continue
+    fi
+    osroot=0
+    [ -e /state/etc/os-release ] && osroot=1
+    [ -e /state/etc/debian_version ] && osroot=1
+    [ -f /state/etc/passwd ] && osroot=1
+    # 独立 /boot 分区：内核/initrd 在分区根，或 grub 目录
+    if ls /state/boot/vmlinuz* /state/vmlinuz* /state/initrd* /state/initramfs* \
+         >/dev/null 2>&1; then
+      osroot=1
+    fi
+    if [ -d /state/grub ] || [ -d /state/grub2 ] || [ -d /state/loader ]; then
+      osroot=1
+    fi
+
+    layout=sub
+    initialized=0
+    if [ -d /state/.aqua-overlay ]; then
+      layout=root
+      initialized=1
+    fi
+    if [ -d /state/.aqua-state ]; then
+      initialized=1
+    fi
+    umount /state 2>/dev/null || true
+
+    if [ "$osroot" = 1 ]; then
+      log "state: 跳过 $dev（label=${label:-无}，看起来是系统盘）"
+      continue
+    fi
+    if [ "$initialized" = 1 ]; then
+      printf '%s|%s|%s\n' "$dev" "$layout" "$label" >> /tmp/aqua-state-preferred
+      log "state: 候选 $dev（label=${label:-无}，已有 Aqua 数据，layout=$layout）"
+    else
+      printf '%s|%s|%s\n' "$dev" "$layout" "$label" >> /tmp/aqua-state-fallback
+      log "state: 候选 $dev（label=${label:-无}，普通数据盘，layout=sub）"
+    fi
+  done
+}
+
+# 从探测结果里挑一个：已有 Aqua 数据的优先，其次普通数据盘。
+pick_state_disk() {
+  preferred=$(head -n 1 /tmp/aqua-state-preferred 2>/dev/null)
+  if [ -n "$preferred" ]; then
+    echo "$preferred"
+    return 0
+  fi
+  fallback=$(head -n 1 /tmp/aqua-state-fallback 2>/dev/null)
+  if [ -n "$fallback" ]; then
+    echo "$fallback"
+    return 0
+  fi
+  return 1
+}
+
+# 依次取出候选（取走就从文件里删掉）。一块挂不上、满了或坏了就试下一块，
+# 不会因为第一块状态盘出问题就整场退回内存盘。
+take_state_candidate() {
+  for list in /tmp/aqua-state-preferred /tmp/aqua-state-fallback; do
+    [ -s "$list" ] || continue
+    line=$(head -n 1 "$list" 2>/dev/null)
+    tail -n +2 "$list" > "$list.next" 2>/dev/null || : > "$list.next"
+    mv "$list.next" "$list" 2>/dev/null || true
+    printf '%s|%s\n' "$list" "$line"
+    return 0
+  done
+  return 1
+}
+
+# ── 状态盘：overlay 上层落盘 ────────────────────────────────────────────────
+# 只挂一次（枚举可能比 ISO 慢，所以放在重试循环里调用）。挂不上不是致命错误：
+# 退回内存盘照常启动，只是重启还原。
+STATE_MODE=volatile
+STATE_MOUNTED=0
+STATE_BASE=/state
+STATE_DEVICE=""
+STATE_LABEL=""
+UPPER=/overlay/upper
+WORK=/overlay/work
+
+mount_state() {
+  [ "$STATE_MOUNTED" = 1 ] && return 0
+  if [ "$STATE_OPT" = off ] || [ "$STATE_OPT" = ram ]; then
+    return 1
+  fi
+
+  mounted=0
+  if [ -n "$STATE_DEV" ]; then
+    label=$(read_ext4_label "$STATE_DEV")
+    if mount -t ext4 -o rw,noatime "$STATE_DEV" /state 2>/dev/null; then
+      dev=$STATE_DEV
+      mounted=1
+    fi
+  else
+    probe_state_disks
+    while taken=$(take_state_candidate); do
+      line=${taken#*|}
+      dev=${line%%|*}
+      rest=${line#*|}
+      label=${rest#*|}
+      if mount -t ext4 -o rw,noatime "$dev" /state 2>/dev/null; then
+        mounted=1
+        break
+      fi
+      echo "$dev" >> /tmp/aqua-state-failed
+      log "state: $dev 挂不上（文件系统脏/只读/空间不足？），试下一块数据盘"
+    done
+  fi
+  if [ "$mounted" != 1 ]; then
+    log "state: 没有可用的 ext4 数据盘"
+    return 1
+  fi
+  STATE_MOUNTED=1
+  STATE_DEVICE=$dev
+  STATE_LABEL=$label
+
+  # 以盘上实际存在的标记决定布局：根布局是老的 Aqua 状态盘；没有
+  # `.aqua-overlay` 的普通数据盘一律用 `/.aqua-state` 子目录，绝不动盘根。
+  if [ -d /state/.aqua-overlay ]; then
+    STATE_BASE=/state
+    # 旧状态盘：Live 时代家目录直接躺在盘根上。新布局把家目录收进
+    # home/<用户>；同一文件系统内 rename，不搬数据。
+    if [ ! -d /state/home ]; then
+      mkdir -p /state/home/aqua
+      for entry in /state/* /state/.[!.]* /state/..?*; do
+        [ -e "$entry" ] || continue
+        base=${entry##*/}
+        case "$base" in
+          home|lost+found|.aqua-overlay) continue ;;
+        esac
+        mv "$entry" /state/home/aqua/ 2>/dev/null \
+          || log "state: 搬 $base 失败，留在盘根"
+      done
+      log "state: 旧盘布局 → /state/home/aqua"
+    fi
+  else
+    STATE_BASE=/state/.aqua-state
+    mkdir -p "$STATE_BASE/home"
+  fi
+
+  if [ "$STATE_OPT" = reset ]; then
+    log "state: reset → 清空 $STATE_BASE/.aqua-overlay（家目录不动）"
+    rm -rf "$STATE_BASE/.aqua-overlay"
+  fi
+  if ! mkdir -p "$STATE_BASE/.aqua-overlay/upper" "$STATE_BASE/.aqua-overlay/work" 2>/dev/null; then
+    log "state: $dev 上建不了 overlay 目录（只读/满？），换下一块"
+    echo "$dev" >> /tmp/aqua-state-failed
+    umount /state 2>/dev/null || true
+    STATE_MOUNTED=0
+    STATE_MODE=volatile
+    STATE_BASE=/state
+    STATE_DEVICE=""
+    STATE_LABEL=""
+    UPPER=/overlay/upper
+    WORK=/overlay/work
+    [ -n "$STATE_DEV" ] && return 1
+    mount_state
+    return $?
+  fi
+  # 空目录能建但写不进数据的盘（满/只读/配额）不能算持久：写 64KB 立刻验一次。
+  probe_file="$STATE_BASE/.aqua-overlay/upper/.aqua-write-test"
+  if ! dd if=/dev/zero of="$probe_file" bs=4096 count=16 2>/dev/null; then
+    log "state: $dev 不可写或几乎满了，换下一块"
+    echo "$dev" >> /tmp/aqua-state-failed
+    umount /state 2>/dev/null || true
+    STATE_MOUNTED=0
+    STATE_MODE=volatile
+    STATE_BASE=/state
+    STATE_DEVICE=""
+    STATE_LABEL=""
+    UPPER=/overlay/upper
+    WORK=/overlay/work
+    [ -n "$STATE_DEV" ] && return 1
+    mount_state
+    return $?
+  fi
+  rm -f "$probe_file"
+  UPPER=$STATE_BASE/.aqua-overlay/upper
+  WORK=$STATE_BASE/.aqua-overlay/work
+  STATE_MODE=persistent
+  log "state: $dev（label=${label:-无}）→ $STATE_BASE，overlay 上层 $UPPER"
+  return 0
+}
+
+try_mount_root() {
+  MEDIA=$(find_media) || return 1
+  mount -t iso9660 -o ro "$MEDIA" /iso 2>/dev/null || return 1
+  [ -f "/iso/$SQFS_REL" ] || return 1
+  losetup /dev/loop0 "/iso/$SQFS_REL" 2>/dev/null || return 1
+  mount -t squashfs -o ro /dev/loop0 /rootfs 2>/dev/null || return 1
+  if mount -t overlay overlay \
+       -o "lowerdir=/rootfs,upperdir=$UPPER,workdir=$WORK" \
+       /newroot 2>/dev/null; then
+    return 0
+  fi
+  # 状态盘上的上层挂不上（盘满 / 只读 / 文件系统坏了）：把这块盘标记为
+  # 本次启动不可用，外层重试时会换下一块数据盘；一块都不行才退回内存盘。
+  if [ "$STATE_MODE" = persistent ]; then
+    log "state: overlay 挂不上（$UPPER，dev=$STATE_DEVICE），试下一块数据盘"
+    [ -n "$STATE_DEVICE" ] && echo "$STATE_DEVICE" >> /tmp/aqua-state-failed
+    umount /state 2>/dev/null || true
+    STATE_MOUNTED=0
+    STATE_MODE=volatile
+    STATE_BASE=/state
+    STATE_DEVICE=""
+    STATE_LABEL=""
+    UPPER=/overlay/upper
+    WORK=/overlay/work
+    return 1
+  fi
+  return 1
+}
+
+cleanup_root() {
+  umount /newroot 2>/dev/null || true
+  umount /rootfs 2>/dev/null || true
+  losetup -d /dev/loop0 2>/dev/null || true
+  umount /iso 2>/dev/null || true
+}
+
+fail() {
+  log "FATAL: $*"
+  if [ -c /dev/tty0 ]; then
+    # VT 字库没有 CJK 字形，这里只能写英文（同第二段的失败页）。
+    printf '\033[H\033[2J' >/dev/tty0 2>/dev/null || true
+    printf 'Aqua DE could not mount its root filesystem.\n\n  %s\n\nDropping to a rescue shell in 20 seconds.\n' "$*" >/dev/tty0 2>/dev/null || true
+  fi
+  sleep 20
+  exec /bin/sh
+}
+
+# 默认严格模式：没有可写 ext4 数据盘就不启动桌面，避免“看起来正常、
+# 重启全还原”。显式 `aqua.state=ram` 才允许内存会话（排障/首次分区）。
+storage_fail() {
+  log "FATAL: no writable ext4 data disk (state=$STATE_MODE dev=${STATE_DEVICE:-none})"
+  if [ -c /dev/tty0 ]; then
+    printf '\033[H\033[2J' >/dev/tty0 2>/dev/null || true
+    cat >/dev/tty0 2>/dev/null <<'MSG'
+        Aqua DE: persistent storage required
+
+  No writable ext4 data disk was found, or its overlay could not be mounted.
+
+  Attach an ext4 data disk (any volume label) and reboot.
+  For a temporary RAM session (changes WILL be lost on reboot), boot with:
+        aqua.state=ram
+
+  Dropping to a rescue shell in 15 seconds...
+MSG
+  fi
+  sleep 15
+  exec /bin/sh
+}
+
+# 光驱要转起来、USB 要枚举，第一次 1.5 秒内找不到是正常现象；
+# 状态盘也可能比 ISO 晚到，所以两者共用这套重试。
+N=0
+while [ "$N" -lt 24 ]; do
+  N=$((N + 1))
+  mount_state || true
+  if try_mount_root; then
+    log "root: $MEDIA ($SQFS_REL) → overlay OK（上层 $UPPER，第 $N 次尝试）"
+    break
+  fi
+  cleanup_root
+  if [ "$N" -eq 24 ]; then
+    fail "找不到卷标 $VOLID 的启动介质，或 /$SQFS_REL 挂不上"
+  fi
+  sleep 1.5
+done
+
+# ── 严格持久化：默认不退回内存盘 ─────────────────────────────────────────────
+# `aqua.state=ram` / `aqua.state=off` 是显式的排障开关；否则没有持久盘就停下，
+# 不把用户放进一个重启必还原的桌面。
+if [ "$STATE_MODE" != "persistent" ] \
+   && [ "$STATE_OPT" != "ram" ] && [ "$STATE_OPT" != "off" ]; then
+  storage_fail
+fi
+
+# ── 把存储形态告诉第二段 ─────────────────────────────────────────────────────
+# 第二段按这个决定 /home 挂哪儿、设置页怎么写、能不能在线更新。写在 /run 里，
+# 跟着下面那次 mount --move 一起进新根。
+mkdir -p /run/aqua
+echo "$STATE_MODE" > /run/aqua/storage
+echo "$STATE_BASE" > /run/aqua/state-base
+echo "$STATE_DEVICE" > /run/aqua/state-device
+echo "$STATE_LABEL" > /run/aqua/state-label
+log "storage: $STATE_MODE（base=$STATE_BASE dev=${STATE_DEVICE:-无} label=${STATE_LABEL:-无}）"
+
+# 状态盘要能被第二段拿到：overlay 的 upper 在 /state 上，而 chroot 之后
+# initramfs 的目录树就看不见了，所以先把 /state bind 进新根（第二段会把它
+# 挂到 /home，并在里面放 .aqua-system 的系统级持久目录）。
+if [ "$STATE_MODE" = persistent ]; then
+  mkdir -p /newroot/state 2>/dev/null || true
+  mount --bind /state /newroot/state || fail "状态盘 bind 进新根失败"
+fi
+
+# ── 换根 ─────────────────────────────────────────────────────────────────────
+# 这里只能用 switch_root，**不是**妥协，是内核不允许别的做法：
+#   fs/namespace.c 的 pivot_root 注释原文——"the current root cannot be on the
+#   'rootfs' (initial ramfs) filesystem"，代码里对应 check_mnt(root_mnt)，
+#   initramfs 的根就是 rootfs，这一条判不过，一律回 EINVAL。
+# 早期版本连着七版试过相对路径 / 绝对路径 / make-rprivate / 可写层换位置，
+# 全部 EINVAL；同一套 squashfs+overlay 在构建机的 ext4 根上 exit=0，就是这条
+# 规则在起作用。rootfs 想换根只有 chroot 一条路，也就是 switch_root。
+#
+# 这几个挂载点属于旧根目录树，换根后要跟着进新根，否则 /dev 会变成 squashfs
+# 里那个空目录。先 move 再换根。
+#   · /dev /proc /sys：第二段 /init 直接要用；
+#   · /run：plymouth 的 /run/plymouth/pid、会话标记都在这儿，必须连续。
+mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/run 2>/dev/null || true
+mount --move /dev  /newroot/dev  || fail "mount --move /dev 失败"
+mount --move /proc /newroot/proc || fail "mount --move /proc 失败"
+mount --move /sys  /newroot/sys  || fail "mount --move /sys 失败"
+mount --move /run  /newroot/run  || fail "mount --move /run 失败"
+
+[ -x /newroot/init ] || fail "新根里没有可执行的 /init"
+
+# 换根不用 busybox 的 switch_root，改用 chroot + exec：
+#   switch_root 会顺手把旧根里的文件删掉给内存腾地方，实测它把新根视图一起
+#   弄坏了——当时 /tmp、/var/log 在 squashfs 里明明存在，起来以后却 ENOENT，
+#   第二段 mkdir/chmod 全部失败，niri 连 session 都开不了（exit=101）。
+#   chroot 只换进程的根，不动挂载树：旧根留在原地不删，代价只是那几 MB 的
+#   initramfs 内存，换来的确定性远比省这点内存值。
+# 兜底：万一镜像里缺这几个运行期目录，在可写层补出来，别让第二段一上来就 ENOENT。
+mkdir -p /newroot/tmp /newroot/var/log /newroot/var/tmp 2>/dev/null || true
+chmod 1777 /newroot/tmp /newroot/var/tmp 2>/dev/null || true
+log "chroot → /newroot/init（不用 switch_root，见上）"
+cd /newroot || fail "进不去 /newroot"
+exec chroot . /init 2>&9
