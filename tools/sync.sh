@@ -24,6 +24,7 @@ tar -czf "$TGZ" \
   Cargo.toml Cargo.lock \
   crates shell niri-config assets/boot assets/brand assets/icons components/ustan \
   compositor/niri/src compositor/niri/niri-config/src compositor/niri/niri-ipc/src \
+  packaging \
   tools/aqua-shell-guard tools/_init_niri_live tools/_init_mount_root tools/mk-iso.sh \
   tools/mk-initramfs.sh tools/sync.sh tools/ustan-build.sh \
   tools/build_test.sh tools/rootfs-portal.sh tools/rootfs-input.sh tools/portal \

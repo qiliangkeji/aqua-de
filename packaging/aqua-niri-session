@@ -1,0 +1,71 @@
+#!/bin/sh
+# Aqua DE 的会话入口：显示管理器按 wayland-sessions/aqua.desktop 调这一条。
+#
+# 和 niri 自带的 niri-session 是同一套路：把登录环境交给 systemd user 管理器，
+# 由 aqua-niri.service 起合成器；退出时停 graphical-session.target。没有
+# systemd user 实例时（非 systemd 发行版 / 容器）直接 exec 合成器。
+#
+# 注意：合成器是打过 Aqua 装饰补丁的 niri，装成 `aqua-niri`，不占用发行版
+# 自己的 `niri` 二进制。窗口装饰与 Aqua IPC 事件必须与外壳同版本。
+#
+# 配置：系统默认在 $PREFIX/share/aqua/niri/config.kdl，首次登录复制到
+# ~/.config/aqua/niri.kdl 并通过 NIRI_CONFIG 交给 niri（用户可写、能热重载）。
+set -u
+
+BIN=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || BIN=/usr/bin
+
+# 活动配置放在用户可写的位置：niri 会监视它，设置页改键盘布局/触控板时
+# 直接把结果写回来就能热重载。首次登录从系统默认配置复制一份。
+CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}
+USER_CONFIG=${AQUA_NIRI_CONFIG:-$CONFIG_HOME/aqua/niri.kdl}
+SYSTEM_CONFIG=$BIN/../share/aqua/niri/config.kdl
+if [ ! -f "$USER_CONFIG" ] && [ -f "$SYSTEM_CONFIG" ]; then
+    mkdir -p "$(dirname "$USER_CONFIG")" 2>/dev/null || true
+    cp "$SYSTEM_CONFIG" "$USER_CONFIG" 2>/dev/null || true
+fi
+export NIRI_CONFIG=$USER_CONFIG
+
+# 作为 systemd user 服务被直接调用时（MANAGERPID 指向 user manager），
+# 不要再套一层 systemctl，直接 exec 合成器。
+if [ -n "${MANAGERPID:-}" ] && [ "${SYSTEMD_EXEC_PID:-}" = "$$" ]; then
+    case "$(ps -p "$MANAGERPID" -o cmd= 2>/dev/null)" in
+    *systemd*--user*) exec "$BIN/aqua-niri" --session ;;
+    esac
+fi
+
+# 登录 shell 修一遍：显示管理器给的环境不一定有完整 PATH（与 niri-session 一致）。
+if [ -n "${SHELL:-}" ] &&
+   grep -q "$SHELL" /etc/shells 2>/dev/null &&
+   ! echo "$SHELL" | grep -Eq 'false|nologin'; then
+    if [ "${1:-}" != "-l" ]; then
+        exec "$SHELL" -l -c "exec \"$0\" -l $*"
+    else
+        shift
+    fi
+fi
+
+if command -v systemctl >/dev/null 2>&1 &&
+   systemctl --user show-environment >/dev/null 2>&1; then
+    if systemctl --user -q is-active aqua-niri.service; then
+        echo 'An Aqua DE session is already running.' >&2
+        exit 1
+    fi
+    systemctl --user reset-failed 2>/dev/null || true
+    # 显式交给 user manager：不依赖 --all 是否被发行版裁剪，合成器一定读到
+    # 用户可写的那份配置。
+    systemctl --user set-environment NIRI_CONFIG="$USER_CONFIG" 2>/dev/null || true
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        # --systemd 同时把变量交给 systemd user（含 NIRI_CONFIG）；niri 起来后
+        # 还会补 WAYLAND_DISPLAY / NIRI_SOCKET，portal 后端因此能被正确拉起。
+        dbus-update-activation-environment --systemd --all 2>/dev/null || true
+    else
+        systemctl --user import-environment 2>/dev/null || true
+    fi
+    systemctl --user --wait start aqua-niri.service || true
+    systemctl --user start --job-mode=replace-irreversibly aqua-shutdown.target 2>/dev/null || true
+    systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET 2>/dev/null || true
+else
+    export XDG_CURRENT_DESKTOP=niri
+    export XDG_SESSION_TYPE=wayland
+    exec "$BIN/aqua-niri" --session
+fi

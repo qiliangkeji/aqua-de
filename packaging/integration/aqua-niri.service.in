@@ -1,0 +1,20 @@
+[Unit]
+Description=Aqua DE compositor (niri with Aqua decorations)
+BindsTo=graphical-session.target
+Before=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target
+Wants=aqua-indexd.service
+
+[Service]
+Slice=session.slice
+# 用 simple 而不是 notify：便携包里的 aqua-niri 不一定带 systemd feature，
+# 缺 READY=1 时 Type=notify 会让会话卡在启动。--wait 仍然等它退出。
+Type=simple
+# 配置路径由 aqua-niri-session 通过 NIRI_CONFIG 交给 systemd user（用户可写，
+# niri 监视它，设置页改键盘布局能热重载）。
+ExecStart=@PREFIX@/bin/aqua-niri --session
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target

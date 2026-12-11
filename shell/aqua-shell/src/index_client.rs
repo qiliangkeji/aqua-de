@@ -14,9 +14,20 @@
 use std::path::PathBuf;
 
 /// 守护进程的二进制路径。`AQUA_INDEXD` 覆盖（测试/便携布局）。
+///
+/// 发行版会把外壳装进 `/usr/bin`，所以先找**和自己同目录**的 `aqua-indexd`，
+/// 再退回 Live 镜像的 `/usr/local/bin`。
 fn binary() -> PathBuf {
     if let Some(path) = std::env::var_os("AQUA_INDEXD") {
         return PathBuf::from(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("aqua-indexd");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
     }
     PathBuf::from("/usr/local/bin/aqua-indexd")
 }

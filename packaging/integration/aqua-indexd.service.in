@@ -1,0 +1,13 @@
+[Unit]
+Description=Aqua DE file indexer (Spotlight)
+PartOf=aqua-niri.service
+After=aqua-niri.service
+
+[Service]
+Type=simple
+ExecStart=@PREFIX@/bin/aqua-indexd --daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=aqua-niri.service

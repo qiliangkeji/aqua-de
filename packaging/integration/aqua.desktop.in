@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Aqua
+Comment=Aqua DE — a macOS-style Wayland desktop
+Exec=@PREFIX@/bin/aqua-niri-session
+Type=Application
+# niri 在 --session 模式下会把 XDG_CURRENT_DESKTOP 设成 niri；这里保持同名，
+# xdg-desktop-portal 才能按 niri-portals.conf 选中 aqua 后端。
+DesktopNames=niri

@@ -31,7 +31,7 @@ use pipewire::spa::utils::{
 };
 use pipewire::spa::{self};
 use pipewire::stream::{Stream, StreamFlags, StreamListener, StreamRc, StreamState};
-use pipewire::sys::{pw_buffer, pw_check_library_version, pw_stream_queue_buffer};
+use pipewire::sys::{pw_buffer, pw_get_library_version, pw_stream_queue_buffer};
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmBuffer, GbmBufferFlags, GbmDevice};
@@ -1603,7 +1603,22 @@ impl CastState {
 fn pw_version_supports_cursor_metadata() -> bool {
     // This PipeWire version fixed a critical memory issue with cursor metadata:
     // https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/2538
-    unsafe { pw_check_library_version(1, 4, 8) }
+    //
+    // `pw_check_library_version` only exists in PipeWire 1.0+ headers. Aqua's
+    // baseline still includes distros with 0.3.65, so parse the runtime
+    // version string from the older `pw_get_library_version` symbol instead.
+    let version = unsafe {
+        let raw = pw_get_library_version();
+        if raw.is_null() {
+            return false;
+        }
+        std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned()
+    };
+    let mut parts = version.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let micro = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor, micro) >= (1, 4, 8)
 }
 
 fn make_pod(buffer: &mut Vec<u8>, object: pod::Object) -> &Pod {

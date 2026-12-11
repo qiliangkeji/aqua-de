@@ -1,0 +1,15 @@
+[Unit]
+Description=Aqua DE removable media mounter
+Documentation=https://github.com/qiliangkeji/aqua-de
+After=local-fs.target
+
+[Service]
+Type=simple
+# 不带参数：aqua-mountd 自己取 uid 1000 的账户，挂到 /run/media/<用户名>，
+# 与 udisks2 的默认挂载点一致（Finder 侧栏读的就是这里）。
+ExecStart=@PREFIX@/bin/aqua-mountd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

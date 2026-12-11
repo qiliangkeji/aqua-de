@@ -2,6 +2,8 @@
 
 [English](PROJECT.en.md)
 
+[安装教程](docs/install-guide.md)
+
 Aqua DE 是一套面向 Linux 的 macOS 风格桌面环境。它不做发行版，重点是把“看起来和用起来像 macOS”这件事在 Wayland 上落地：窗口有服务端绘制的标题栏和红绿灯，桌面有菜单栏、Dock、启动台、Spotlight、通知中心和控制中心，常用的小工具也随系统一起提供。
 
 做它的原因很直接：Linux 上不缺桌面环境，但把 macOS 那套窗口、菜单和快捷键细节做完整的并不多。Aqua DE 选择在 Wayland 上重做这些细节，而不是给现有桌面套一层主题。

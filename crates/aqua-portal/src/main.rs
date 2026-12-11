@@ -46,6 +46,23 @@ mod linux {
             .unwrap_or(0)
     }
 
+    /// 外壳二进制。发行版装进 `/usr/bin` 时 `aqua-shell` 与 portal 同目录；
+    /// Live 镜像退回 `/usr/local/bin`。`AQUA_SHELL_BIN` 可显式覆盖。
+    fn shell_binary() -> PathBuf {
+        if let Some(path) = std::env::var_os("AQUA_SHELL_BIN") {
+            return PathBuf::from(path);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join("aqua-shell");
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+        PathBuf::from("/usr/local/bin/aqua-shell")
+    }
+
     fn log(msg: &str) {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -714,7 +731,7 @@ mod linux {
         let state = Arc::new(RequestState::default());
         export_request(conn, handle, state.clone()).await;
 
-        let spawned = tokio::process::Command::new("/usr/local/bin/aqua-shell")
+        let spawned = tokio::process::Command::new(shell_binary())
             .args(["--cmd", command])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -742,7 +759,7 @@ mod linux {
             },
             _ = state.wake.notified() => {
                 log(&format!("Request.Close → aqua-shell --cmd {cancel_command}"));
-                let _ = tokio::process::Command::new("/usr/local/bin/aqua-shell")
+                let _ = tokio::process::Command::new(shell_binary())
                     .arg("--cmd")
                     .arg(cancel_command)
                     .stdin(Stdio::null())

@@ -2,6 +2,7 @@
 # 会话入口：niri 的 `spawn-sh-at-startup` 只调这一条。
 #
 # 两种模式，读 /run/aqua/session-mode（`/init` 在起 niri 前写好）：
+# 装进发行版后没有 `/init`，也没有这个文件，默认按 normal 走（不进 OOBE）。
 #
 #   oobe 首次开机向导。向导本身是 `aqua-shell --oobe`，正常结束时它写
 #        /run/aqua/oobe.env + /run/aqua/account.env，然后请求整会话 relogin
@@ -14,8 +15,24 @@
 # 而 `exec /init`（退出登录重拉）用的是同一份 config.kdl。
 set -u
 
-MODE=$(cat /run/aqua/session-mode 2>/dev/null || echo normal)
-LOG=${AQUA_SHELL_LOG:-/tmp/aqua-shell.log}
+# 会话模式：Live 镜像由 /init 写 /run/aqua/session-mode；装进发行版后没有
+# /init，默认就是 normal，OOBE 不参与（账户归发行版自己管）。
+MODE=${AQUA_SESSION_MODE:-}
+LIVE=0
+if [ -z "$MODE" ] && [ -r /run/aqua/session-mode ]; then
+    MODE=$(cat /run/aqua/session-mode 2>/dev/null || echo normal)
+    LIVE=1
+fi
+MODE=${MODE:-normal}
+STATE_HOME=${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}
+# Live 镜像的 /init 会把日志 tail 到串口，路径必须还是 /tmp/aqua-shell.log；
+# 发行版会话没有 /init，按用户状态目录落盘。
+if [ -d /run/aqua ]; then
+    LOG=${AQUA_SHELL_LOG:-/tmp/aqua-shell.log}
+else
+    LOG=${AQUA_SHELL_LOG:-$STATE_HOME/aqua/shell.log}
+fi
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
 
 log() {
     echo "[session $(date '+%H:%M:%S' 2>/dev/null)] $*" >>"$LOG" 2>/dev/null || true
@@ -32,7 +49,8 @@ if [ -x /usr/bin/fcitx5 ]; then
     # 没有用户配置时写一份「键盘 US + 拼音，拼音默认」，否则 fcitx5
     # 只启用 keyboard-us，装了拼音也打不了中文。
     PROFILE="$HOME/.config/fcitx5/profile"
-    if [ ! -f "$PROFILE" ]; then
+    # 只在 Live 会话里铺默认配置：发行版用户的输入法配置是他自己的，不覆盖。
+    if [ "$LIVE" = 1 ] && [ ! -f "$PROFILE" ]; then
         mkdir -p "$HOME/.config/fcitx5" 2>/dev/null
         cat >"$PROFILE" 2>/dev/null <<'EOF'
 [Groups/0]
@@ -141,4 +159,16 @@ case "$MODE" in
     ;;
 esac
 
-exec /usr/local/bin/aqua-shell-guard --layer-shell
+GUARD=${AQUA_SHELL_GUARD:-}
+if [ -z "$GUARD" ]; then
+    # 先找与自己同目录（发行版装进 /usr/bin），再走 PATH，最后回退 Live 路径。
+    HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || HERE=
+    if [ -n "$HERE" ] && [ -x "$HERE/aqua-shell-guard" ]; then
+        GUARD=$HERE/aqua-shell-guard
+    elif command -v aqua-shell-guard >/dev/null 2>&1; then
+        GUARD=$(command -v aqua-shell-guard)
+    else
+        GUARD=/usr/local/bin/aqua-shell-guard
+    fi
+fi
+exec "$GUARD" --layer-shell

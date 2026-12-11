@@ -34,14 +34,35 @@ mod linux {
         gid: u32,
     }
 
+    /// 装进发行版时没有 `/init` 传 `--base/--uid/--gid`：取 1000 号账户，
+    /// 挂到 udisks 与 Finder 都认的 `/run/media/<用户名>`。
+    fn first_desktop_user() -> (String, u32, u32) {
+        if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
+            for line in text.lines() {
+                let mut fields = line.split(':');
+                let name = fields.next().unwrap_or("");
+                let _password = fields.next();
+                let uid = fields.next().and_then(|value| value.parse::<u32>().ok());
+                let gid = fields.next().and_then(|value| value.parse::<u32>().ok());
+                if let (Some(uid), Some(gid)) = (uid, gid) {
+                    if uid == 1000 && !name.is_empty() {
+                        return (name.to_string(), uid, gid);
+                    }
+                }
+            }
+        }
+        ("aqua".to_string(), 1000, 1000)
+    }
+
     impl Default for Args {
         fn default() -> Self {
+            let (user, uid, gid) = first_desktop_user();
             Self {
                 once: false,
                 interval: 2,
-                base: PathBuf::from("/run/media/aqua"),
-                uid: 1000,
-                gid: 1000,
+                base: PathBuf::from("/run/media").join(user),
+                uid,
+                gid,
             }
         }
     }

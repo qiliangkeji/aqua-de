@@ -193,6 +193,22 @@ impl AutoSession {
 mod aqua_power {
     use anyhow::{Context, Result};
 
+    /// 外壳二进制：`AQUA_SHELL_BIN` → 同目录 → Live 镜像的 `/usr/local/bin`。
+    fn shell_binary() -> std::path::PathBuf {
+        if let Some(path) = std::env::var_os("AQUA_SHELL_BIN") {
+            return std::path::PathBuf::from(path);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join("aqua-shell");
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+        std::path::PathBuf::from("/usr/local/bin/aqua-shell")
+    }
+
     pub fn is_root() -> bool {
         unsafe { libc::geteuid() == 0 }
     }
@@ -228,7 +244,7 @@ mod aqua_power {
 
     /// 走控制 socket，不自己起进程：`aqua-shell --cmd lock` 只发一条命令就退。
     pub fn lock_screen() {
-        let _ = std::process::Command::new("/usr/local/bin/aqua-shell")
+        let _ = std::process::Command::new(shell_binary())
             .args(["--cmd", "lock"])
             .spawn();
     }

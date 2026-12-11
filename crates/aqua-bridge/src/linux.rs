@@ -1661,13 +1661,28 @@ fn publish_clipboard(clipboard: &ClipboardService, tx: &std::sync::mpsc::Sender<
     let _ = tx.send(Event::ClipboardSnippets(snippets));
 }
 
+/// `aqua-useradd` 的路径：`AQUA_USERADD` → 同目录（发行版装在 `/usr/bin`）→
+/// Live 镜像的 `/usr/local/bin`。pkexec 只接受绝对路径，不能靠 PATH。
+fn useradd_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("AQUA_USERADD") {
+        return PathBuf::from(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("aqua-useradd");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("/usr/local/bin/aqua-useradd")
+}
+
 fn add_local_user(name: &str, password: &str) -> Result<(), String> {
     let mut child = ProcessCommand::new("pkexec")
-        .args([
-            "--disable-internal-agent",
-            "/usr/local/bin/aqua-useradd",
-            name,
-        ])
+        .arg("--disable-internal-agent")
+        .arg(useradd_binary())
+        .arg(name)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

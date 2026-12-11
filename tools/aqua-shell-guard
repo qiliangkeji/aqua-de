@@ -21,8 +21,27 @@
 #   /usr/local/bin/aqua-shell-guard --layer-shell
 set -u
 
-BIN=${AQUA_SHELL_BIN:-/usr/local/bin/aqua-shell}
-LOG=${AQUA_SHELL_LOG:-/tmp/aqua-shell.log}
+BIN=${AQUA_SHELL_BIN:-}
+if [ -z "$BIN" ]; then
+    # 发行版把外壳与守护一起装进 /usr/bin：先找同目录，再找 PATH，
+    # 最后才回退 Live 镜像的 /usr/local。
+    here=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || here=
+    if [ -n "$here" ] && [ -x "$here/aqua-shell" ]; then
+        BIN=$here/aqua-shell
+    elif command -v aqua-shell >/dev/null 2>&1; then
+        BIN=$(command -v aqua-shell)
+    else
+        BIN=/usr/local/bin/aqua-shell
+    fi
+fi
+STATE_HOME=${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}
+# Live 镜像的 /init 会 tail /tmp/aqua-shell.log 到串口；发行版会话没有 /init，
+# 按用户状态目录落盘，避免多用户共用 /tmp 里同一个文件。
+if [ -d /run/aqua ]; then
+    LOG=${AQUA_SHELL_LOG:-/tmp/aqua-shell.log}
+else
+    LOG=${AQUA_SHELL_LOG:-$STATE_HOME/aqua/shell.log}
+fi
 MAX=${AQUA_SHELL_MAX_RESTARTS:-5}
 
 # 单实例锁：OOBE 的 relogin 会让 /init 起新 niri + 新 guard，而旧 guard

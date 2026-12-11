@@ -208,7 +208,14 @@ pub fn user_config_path() -> PathBuf {
 /// 把设置写进用户 niri 配置。返回实际写入的路径。
 #[cfg(target_os = "linux")]
 pub fn apply(settings: &Settings) -> Result<PathBuf, String> {
-    let base_path = PathBuf::from("/etc/niri/config.kdl");
+    // 发行版会话把活动配置交给 NIRI_CONFIG（用户可写、niri 监视它，改完热重载）；
+    // Live 镜像没有这个变量，仍以 /etc/niri/config.kdl 为底稿写用户配置。
+    let target = std::env::var_os("NIRI_CONFIG")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let base_path = target
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/etc/niri/config.kdl"));
     let base = std::fs::read_to_string(&base_path).map_err(|error| {
         format!(
             "读不到 {}：{error}。这台机器不是 Aqua 的 niri 会话，输入设置无法下发。",
@@ -223,7 +230,7 @@ pub fn apply(settings: &Settings) -> Result<PathBuf, String> {
     )
     .ok_or_else(|| "系统 niri 配置里没有 input 段，未写入（避免写坏配置）".to_string())?;
 
-    let path = user_config_path();
+    let path = target.unwrap_or_else(user_config_path);
     crate::atomic::write(&path, patched.as_bytes()).map_err(|error| error.to_string())?;
     // 输入法那份是「附带」的：写不进去（没装 fcitx5、目录只读）不该让
     // 键盘布局也一起失败。

@@ -1,0 +1,9 @@
+// Aqua DE：设置页的「添加用户」通过 pkexec 调 aqua-useradd。
+// 不同发行版对 org.freedesktop.policykit.exec 的默认策略不一致；这里只对
+// 我们自己的助手钉死「管理员认证、本会话内可复用」，不影响别的程序。
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "@PREFIX@/bin/aqua-useradd") {
+        return polkit.Result.AUTH_ADMIN_KEEP;
+    }
+});

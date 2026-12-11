@@ -1,3 +1,4 @@
+#!/bin/bash
 #   aqua-doctor            # 人读
 #   aqua-doctor --quiet    # 只输出 FAIL 行，退出码非 0 表示有缺口
 # 检查的是「后端命令 / D-Bus 服务 / 关键文件 / 权限基线」，不启动任何东西。
