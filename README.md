@@ -2,9 +2,25 @@
 
 [English](PROJECT.en.md)
 
-[安装教程](docs/install-guide.md)
+[安装教程](docs/install-guide.md) · [在线安装脚本](install.sh) · [国内镜像下载](https://ghfast.top/https://github.com/qiliangkeji/aqua-de/releases/download/v0.1.0/aqua-de-0.1.0-linux-x86_64.tar.gz)
 
 Aqua DE 是一套面向 Linux 的 macOS 风格桌面环境。它不做发行版，重点是把“看起来和用起来像 macOS”这件事在 Wayland 上落地：窗口有服务端绘制的标题栏和红绿灯，桌面有菜单栏、Dock、启动台、Spotlight、通知中心和控制中心，常用的小工具也随系统一起提供。
+
+## 安装（Linux）
+
+支持 Debian 12+、Ubuntu 22.04+（libinput 需 1.21+）、Fedora 39+、Arch / Manjaro、openSUSE Tumbleweed 的 x86_64 桌面。执行：
+
+```bash
+curl -fsSL "https://ghfast.top/https://raw.githubusercontent.com/qiliangkeji/aqua-de/master/install.sh" | sudo bash
+```
+
+脚本会通过 `ghfast.top` 镜像下载 `aqua-de-0.1.0-linux-x86_64.tar.gz`，校验 SHA256，安装运行依赖并注册 Aqua 会话。只想先验证下载和校验，不安装：
+
+```bash
+curl -fsSL "https://ghfast.top/https://raw.githubusercontent.com/qiliangkeji/aqua-de/master/install.sh" | sudo bash -s -- --dry-run
+```
+
+也可以克隆仓库后执行 `sudo bash install.sh`。完整参数、手工安装、卸载和故障排查见 [安装教程](docs/install-guide.md)。
 
 做它的原因很直接：Linux 上不缺桌面环境，但把 macOS 那套窗口、菜单和快捷键细节做完整的并不多。Aqua DE 选择在 Wayland 上重做这些细节，而不是给现有桌面套一层主题。
 

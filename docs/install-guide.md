@@ -4,6 +4,54 @@
 
 如果你要从源码编译，或者要打包成发行版原生包，先看本文第 8 节，再看 [`install-other-distros.md`](install-other-distros.md)。
 
+## 0. 一键安装（推荐）
+
+目标机已经在第 1.1 节的支持范围内时，直接执行：
+
+```bash
+curl -fsSL "https://ghfast.top/https://raw.githubusercontent.com/qiliangkeji/aqua-de/master/install.sh" | sudo bash
+```
+
+脚本按顺序做这些事：
+
+1. 检查 x86_64、glibc 2.35+、systemd，以及 libinput 是否带 `LIBINPUT_1.21` 符号。
+2. 从 `ghfast.top` 镜像下载 `aqua-de-0.1.0-linux-x86_64.tar.gz`；镜像失败自动回退 GitHub 原始地址。
+3. 用内置 SHA256 校验安装包，解压到临时目录。
+4. 执行包内 `install-deps.sh --runtime --yes` 安装运行依赖。
+5. 执行包内 `install.sh --prefix=/usr/local --version 0.1.0`，写入二进制、会话文件、systemd 单元和 portal 配置。
+
+只验证下载、SHA256 和解压，不安装：
+
+```bash
+curl -fsSL "https://ghfast.top/https://raw.githubusercontent.com/qiliangkeji/aqua-de/master/install.sh" | sudo bash -s -- --dry-run
+```
+
+常用参数：
+
+```bash
+# 装到其他前缀
+curl -fsSL "https://ghfast.top/https://raw.githubusercontent.com/qiliangkeji/aqua-de/master/install.sh" \
+  | sudo bash -s -- --prefix /usr/local
+
+# 依赖已经自己装好，跳过 install-deps.sh
+curl -fsSL "https://ghfast.top/https://raw.githubusercontent.com/qiliangkeji/aqua-de/master/install.sh" \
+  | sudo bash -s -- --no-deps
+
+# 不用镜像，直连 GitHub
+curl -fsSL "https://ghfast.top/https://raw.githubusercontent.com/qiliangkeji/aqua-de/master/install.sh" \
+  | sudo bash -s -- --mirror ""
+```
+
+如果 raw 地址暂时不可用，克隆仓库后执行根目录的 `install.sh`：
+
+```bash
+git clone https://github.com/qiliangkeji/aqua-de.git
+cd aqua-de
+sudo bash install.sh
+```
+
+Ubuntu 22.04 原版 libinput 是 1.20，脚本会直接拒绝；先按附录 A.2 升到 1.21，或者改用 Ubuntu 24.04+/Debian 12+。脚本不会自动升级 libinput，也不会自动改 `aqua-mountd` 的 uid。NixOS、Alpine、FreeBSD 不在这个二进制包范围内，脚本也会拒绝，按 [`install-other-distros.md`](install-other-distros.md) 源码构建。
+
 ## 1. 支持范围
 
 ### 1.1 这套二进制包支持什么
@@ -99,6 +147,19 @@ aqua-de-0.1.0-linux-x86_64.tar.gz: OK
 
 ```text
 d81028465bc8beba1a6fe7f50dde1a2b213372961a92717bb7469534ca928216
+```
+
+国内镜像下载（GitHub Release 经 `ghfast.top` 加速）：
+
+```bash
+curl -fL --retry 3 -o aqua-de-0.1.0-linux-x86_64.tar.gz \
+  "https://ghfast.top/https://github.com/qiliangkeji/aqua-de/releases/download/v0.1.0/aqua-de-0.1.0-linux-x86_64.tar.gz"
+```
+
+如果镜像不可用，把前缀去掉，改用 GitHub 原始地址：
+
+```text
+https://github.com/qiliangkeji/aqua-de/releases/download/v0.1.0/aqua-de-0.1.0-linux-x86_64.tar.gz
 ```
 
 ## 2. 安装前检查
@@ -257,6 +318,10 @@ sudo ln -sf /usr/bin/xwayland-satellite /usr/local/bin/xwayland-satellite
 没有它时 Wayland 原生应用正常，Steam、旧 Qt、Java 等 X11 应用会报 `error spawning xwayland-satellite`。
 
 ## 4. 安装 Aqua DE
+
+> 不想手工执行本节，直接用第 0 节的一键脚本。
+
+如果还没下载安装包，先执行第 1.3 节的国内镜像 `curl` 命令。
 
 ```bash
 tar -xzf aqua-de-0.1.0-linux-x86_64.tar.gz

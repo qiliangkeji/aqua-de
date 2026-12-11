@@ -78,7 +78,7 @@ cat > "$ROOT/etc/aqua/update.conf" <<'EOF'
 # 留空 = 不检查；用户级配置文件 ~/.config/aqua-de/update.conf 会覆盖这里。
 manifest_url=https://github.com/qiliangkeji/aqua-de/releases/latest/download/update.txt
 # 国内镜像前缀（如 https://ghfast.top/）；空 = 直连。
-mirror=
+mirror=https://ghfast.top/
 channel=stable
 auto_check=1
 EOF
