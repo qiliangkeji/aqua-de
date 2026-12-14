@@ -1,0 +1,14 @@
+# G7 电量 Mon Dec 14 13:50:56 UTC 2026
+
+## sysctl hw.acpi.battery
+sysctl: unknown oid 'hw.acpi.battery'
+
+## 实现
+287:        let percent = sysctl_i32("hw.acpi.battery.life")?;
+288:        let state = sysctl_i32("hw.acpi.battery.state").unwrap_or(-1);
+289-        Some(Battery {
+290-            percent: percent.clamp(0, 100) as u8,
+291-            // FreeBSD：0 高电量、1 低电量、2 危险、3 充电中、4 未知、5 放电。
+
+## 结论：VMware 虚拟机无 ACPI 电池，设置页显示「未检测到电池」（不是 --）；
+## 数值化验收 ENV-BLOCKED。复测：笔记本实体机 sysctl hw.acpi.battery

@@ -1,0 +1,2 @@
+# G7 快照 Mon Dec 14 14:35:53 UTC 2026
+vmrun listSnapshots: g0-spec / g1-installed / g7-services

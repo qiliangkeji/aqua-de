@@ -1,0 +1,20 @@
+# G4 显卡可用性探测  (host aqua-fbsd, Mon Dec 14 12:12:53 UTC 2026)
+
+## pciconf -lv | grep -B3 -A3 display
+vgapci0@pci0:0:15:0:	class=0x030000 rev=0x00 hdr=0x00 vendor=0x15ad device=0x0405 subvendor=0x15ad subdevice=0x0405
+    vendor     = 'VMware'
+    device     = 'SVGA II Adapter'
+    class      = display
+    subclass   = VGA
+mpt0@pci0:0:16:0:	class=0x010000 rev=0x01 hdr=0x00 vendor=0x1000 device=0x0030 subvendor=0x15ad subdevice=0x1976
+    vendor     = 'Broadcom / LSI'
+
+## kldstat 里的 KMS 驱动
+(无 i915 / amdgpu / radeon / vmwgfx / virtio_gpu 模块)
+
+## /dev/dri
+ls: /dev/dri: No such file or directory
+(没有 /dev/dri)
+
+## 结论
+ENV-BLOCKED: FreeBSD 无该虚拟显卡的 KMS 驱动，/dev/dri 不存在，无法上屏。

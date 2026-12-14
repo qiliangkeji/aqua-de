@@ -1,0 +1,28 @@
+# accept.sh 输出（EV=/root/evidence R=/home/aqua/aqua-de）
+# 退出码 0（fail=0）
+
+PASS	os-version	15.1-RELEASE
+PASS	rustc	rustc 1.98.1 (48a229cea 2026-09-01) (built from a source tarball)
+PASS	pkg-deps	all present
+PASS	seatd-running	9791
+PASS	dbus-running	
+PASS	bin-aqua-niri	/home/aqua/aqua-de/target/release/aqua-niri
+PASS	bin-aqua-shell	
+PASS	cargo-test	ok-blocks=23
+PASS	offscreen-render	bytes= 3901014
+ENV-BLOCKED	kms	no /dev/dri (VMware 无 vmwgfx；需 QEMU/virtio-gpu 或物理机)
+PASS	rundir	/var/run/aqua
+PASS	no-legacy-rundir	
+PASS	no-proc-in-business	
+PASS	indexd-status	
+ENV-BLOCKED	shell-running	无 KMS，无法上屏
+PASS	media-root	/var/run/media
+ENV-BLOCKED	acpi-sleep	无 S3
+PASS	aqua-platform-tests	2 blocks
+
+== summary: pass=15 fail=0 env-blocked=3 ==
+
+## ENV-BLOCKED 说明（原因 / 复测 / 追踪）
+kms: VMware SVGA II 无 vmwgfx；复测=qemu virtio-gpu-gl-pci 后 kldload virtio_gpu; ls /dev/dri；追踪=REPORT 遗留
+shell-running: 无 /dev/dri 起不了合成器，layer-shell 报 NoCompositor；复测=拿到 /dev/dri 后 dbus-run-session -- aqua-niri-session + pgrep aqua-shell --layer-shell；追踪=REPORT 遗留
+acpi-sleep: supported_sleep_state=S1 S4 S5，acpiconf -s 3 返回 ENOTSUP；复测=实体机 acpiconf -s 3 后 dmesg|tail；追踪=REPORT 遗留

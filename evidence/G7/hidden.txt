@@ -1,0 +1,35 @@
+# G7 蓝牙/录屏/剪贴板历史隐藏 Mon Dec 14 13:50:49 UTC 2026
+
+## command -v 探测（均应无输出）
+bluetoothctl -> 
+cliphist -> 
+gpu-screen-recorder -> 
+wl-screenrec -> 
+wf-recorder -> 
+
+## 能力层实现（FreeBSD 恒 false）
+15:    pub bluetooth: bool,
+16-    /// 剪贴板历史（FreeBSD 无 `cliphist`，首版只保留当前剪贴板）。
+17:    pub clipboard_history: bool,
+18-    /// 录屏（`gpu-screen-recorder` 在 FreeBSD 无对应物）。
+19:    pub screen_record: bool,
+20-    /// 系统音量（有 `pactl`/`wpctl` 用它，否则退回 `mixer(8)`）。
+--
+37:            bluetooth: false,
+38:            clipboard_history: false,
+39:            screen_record: false,
+40-            audio_mixer: false,
+--
+77:            bluetooth: false,
+78-            // 无 cliphist → 只保留当前剪贴板。
+79:            clipboard_history: false,
+80-            // 无 gpu-screen-recorder → 隐藏。
+81:            screen_record: false,
+82-            // pipewire 的 wpctl 或 base 的 mixer(8) 有一个就够。
+
+## UI 消费点（caps() 为 false 时不渲染入口）
+/home/aqua/aqua-de/shell/aqua-shell/src/app.rs:2454:        if !aqua_platform::caps::caps().clipboard_history {
+/home/aqua/aqua-de/shell/aqua-shell/src/apps/settings.rs:3959:        if aqua_platform::caps::caps().bluetooth {
+/home/aqua/aqua-de/shell/aqua-shell/src/apps/settings.rs:5291:        if aqua_platform::caps::caps().screen_record {
+/home/aqua/aqua-de/shell/aqua-shell/src/control_center.rs:207:        if aqua_platform::caps::caps().bluetooth {
+/home/aqua/aqua-de/shell/aqua-shell/src/menu.rs:1010:            aqua_platform::caps::caps()

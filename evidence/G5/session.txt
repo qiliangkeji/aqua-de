@@ -1,0 +1,17 @@
+# G5 会话验证 — 轨道 B 说明
+
+`niri msg version` 需要有一个正在运行的 niri/aqua-niri 实例与其 IPC socket。
+本 VM 为 VMware SVGA II，无 KMS 驱动（G4 已判 ENV-BLOCKED），无法起嵌套合成器会话，因此：
+
+  $ AQUA_NIRI_SOCKET=/var/run/aqua/niri.sock aqua-niri msg version
+  Error: error connecting to the niri socket
+  Caused by: No such file or directory (os error 2)
+  $ ls /var/run/aqua/niri.sock
+  ls: No such file or directory
+
+结论:
+- `aqua-niri --version` → `niri 26.04 (1999a0d)`，rc=0（二进制自检通过）
+- `niri msg version` → **ENV-BLOCKED**（无合成器会话 / 无 socket），复测命令：
+    su -l aqua -c 'aqua-niri' &   # 需可用 DRM 或 headless 后端
+    /home/aqua/aqua-de/target/release/aqua-niri msg version
+- G5 的 shot-*.png 同属 GUI 上屏项 → ENV-BLOCKED（离屏渲染截图在 G6 用 `aqua-shell --shot` 完成）

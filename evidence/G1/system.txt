@@ -1,0 +1,27 @@
+# G1 系统安装与首启验证 (host aqua-fbsd, Mon Dec 14 12:13:32 UTC 2026)
+
+## 系统版本
+15.1-RELEASE
+15.1-RELEASE
+15.1-RELEASE
+
+## 内核与内存
+FreeBSD
+15.1-RELEASE
+4
+6402068480
+
+## 磁盘
+Filesystem        Size    Used   Avail Capacity  Mounted on
+/dev/gpt/root0     35G    8.3G     24G    26%    /
+
+## 启动方式（BIOS 顺序 / 光驱状态）
+(VM 配置见宿主 G0/vm-spec.txt)
+
+## 网络
+em0: flags=1008843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,LOWER_UP> metric 0 mtu 1500
+	inet 192.168.74.137 netmask 0xffffff00 broadcast 192.168.74.255
+lo0: flags=1008049<UP,LOOPBACK,RUNNING,MULTICAST,LOWER_UP> metric 0 mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+
+## 安装方式说明见 install-method.md

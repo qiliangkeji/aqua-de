@@ -1,0 +1,21 @@
+# G7 aqua-mountd getmntinfo 验证 Mon Dec 14 13:50:11 UTC 2026
+
+## 制作 ISO 并挂成 md0
+total 10
+drwxr-xr-x  3 root aqua   512 Dec 14 13:50 .
+drwxr-xr-x  3 aqua aqua   512 Dec 14 13:48 ..
+drwxr-xr-x  2 root wheel 2048 Dec 14 13:49 md0
+/dev/md0 on /var/run/media/aqua/md0 (cd9660, local, noatime, read-only)
+
+## 拔盘（mdconfig -d）
+total 8
+drwxr-xr-x  2 root aqua 512 Dec 14 13:50 .
+drwxr-xr-x  3 aqua aqua 512 Dec 14 13:48 ..
+(md0 已不在挂载表)
+
+## mountd 日志
+[mountd 1797256137] start pid=15672 base=/var/run/media/aqua interval=2s
+[mountd 1797256183] mounted /dev/md0 (cd9660) -> /var/run/media/aqua/md0
+[mountd 1797256195] unmounted /var/run/media/aqua/md0
+[mountd 1797256211] mounted /dev/md0 (cd9660) -> /var/run/media/aqua/md0
+[mountd 1797256217] unmounted /var/run/media/aqua/md0

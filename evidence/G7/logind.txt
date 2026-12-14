@@ -1,0 +1,11 @@
+# G7 aqua-logind 电源动作 Mon Dec 14 13:50:24 UTC 2026
+
+## supported_sleep_state
+S1 S4 S5
+
+## acpiconf -s 3
+acpiconf: request sleep type (3) failed: Operation not supported
+rc=74
+
+## 结论：本 VM 无 S3（仅 S1 S4 S5），睡眠能力 ENV-BLOCKED；
+## 复测：换支持 S3 的机器执行 acpiconf -s 3 后 dmesg | tail

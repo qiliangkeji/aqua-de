@@ -1,0 +1,12 @@
+# G7 aqua-indexd kqueue 验证 Mon Dec 14 13:49:25 UTC 2026
+db: /home/aqua/.local/state/aqua/index.db (sqlite)
+files: 7907
+state: ready
+indexed: 7907
+roots: /home/aqua
+updated: 1797256157
+watching: 1
+
+## 创建 /home/aqua/AQUA-KQUEUE-TEST.txt
+name	/home/aqua/AQUA-KQUEUE-TEST.txt
+## 删除

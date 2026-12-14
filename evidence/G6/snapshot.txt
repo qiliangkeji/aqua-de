@@ -1,0 +1,4 @@
+# G6 快照 Mon Dec 14 14:27:10 UTC 2026
+vmrun listSnapshots:
+ g0-spec / g1-installed / g6-shell
+说明：宿主磁盘仅 ~8GB，三份带内存快照无法共存；g6-shell 拍完后轮换给 g7-services。

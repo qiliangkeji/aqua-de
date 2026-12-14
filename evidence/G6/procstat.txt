@@ -1,0 +1,23 @@
+# G6 进程级验证 Mon Dec 14 13:49:00 UTC 2026
+
+## pgrep
+15472 su aqua -c PATH=/usr/local/bin:/usr/bin:/bin; /home/aqua/aqua-de/target/release/aqua-indexd --daemon
+15474 /home/aqua/aqua-de/target/release/aqua-indexd --daemon
+15670 daemon: /home/aqua/aqua-de/target/release/aqua-mountd[15672]
+15672 /home/aqua/aqua-de/target/release/aqua-mountd
+
+## procstat -c indexd
+  PID COMM             ARGS                                                 
+15474 aqua-indexd      /home/aqua/aqua-de/target/release/aqua-indexd --daemon
+
+## procstat -c mountd
+  PID COMM             ARGS                                                 
+15672 aqua-mountd      /home/aqua/aqua-de/target/release/aqua-mountd
+
+## shell.log 无 panic 检查
+0
+
+## --layer-shell（预期 ENV-BLOCKED：无合成器）
+[aqua-shell] 启动 build=v0.0.1 pid=15689
+The provided value is outside of the valid range
+Error: Connect(NoCompositor)
