@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Aqua
+Comment=Aqua DE — a macOS-style Wayland desktop
+Exec=/usr/local/bin/aqua-niri-session
+Type=Application
+# 桌面名与 niri 保持一致：xdg-desktop-portal 按 niri-portals.conf 选后端。
+DesktopNames=niri

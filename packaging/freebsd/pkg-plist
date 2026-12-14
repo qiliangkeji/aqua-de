@@ -1,0 +1,14 @@
+bin/aqua-shell
+bin/aqua-indexd
+bin/aqua-mountd
+bin/aqua-logind
+bin/aqua-niri
+bin/aqua-session
+bin/aqua-shell-guard
+bin/aqua-useradd
+bin/aqua-niri-session
+share/aqua/niri/config.kdl
+share/wayland-sessions/aqua.desktop
+share/xdg-desktop-portal/portals/aqua.portal
+etc/xdg/xdg-desktop-portal/niri-portals.conf
+etc/rc.d/aqua_mountd

@@ -1,0 +1,14 @@
+Aqua DE is a macOS-style Wayland desktop environment built around two parts:
+
+  - the Aqua shell (aqua-shell): menu bar, Dock, window decorations, Finder,
+    Settings and the other first-party apps, drawn with iced + a CPU renderer;
+  - an Aqua-decorated niri compositor (aqua-niri): a fork of niri 26.04 with
+    the Aqua title bar, traffic lights and window animations inlined.
+
+Services included: aqua-indexd (file index + search), aqua-mountd (removable
+media), aqua-logind (login1 provider), plus a portal backend.
+
+This is the first FreeBSD port: the shell runs against a Wayland compositor,
+GPU drivers come from graphics/mesa-dri, and a few Linux-only backends
+(Bluetooth/BlueZ, cliphist, gpu-screen-recorder) are intentionally hidden
+until native backends exist.  See /usr/local/share/doc/aqua-de/freebsd.md.

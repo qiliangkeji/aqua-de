@@ -1,7 +1,9 @@
 # FreeBSD 移植说明
 
-> 状态：**P0–P2 进行中**（2026-12-14）。本文写的是"已经在 FreeBSD 上验过的"和
-> "首版明确不提供的"，不是愿景清单。每条结论后面都标了证据来源。
+> 状态：**G0–G8 完成，轨道 B（无 GPU 闭合）**（2026-12-14）。本文写的是"已经在
+> FreeBSD 上验过的"和"首版明确不提供的"，不是愿景清单。
+> 验收记录：`/root/evidence/accept.txt`（15 PASS / 0 FAIL / 3 ENV-BLOCKED），
+> 汇总见仓库根 `REPORT.md`。
 >
 > 目标平台：FreeBSD 15.1-RELEASE / amd64，Wayland 会话，`seatd` + `dbus`，单用户桌面。
 > OpenBSD / NetBSD 不在范围内（没有完整的 KMS/DRM，niri 起不来）。
@@ -127,3 +129,42 @@ greetd + tuigreet（或 tty 登录）
 3. **没有 NetworkManager**：首版只有 `ifconfig` 级别的状态显示与开关。
 4. **没有 udev**：用 `libudev-devd`（兼容 udev API）或 `devinfo(8)`。
 5. **文件监听**：`inotify` → `kqueue`（`notify` crate 或自写 `FsWatcher`）。
+## 7. G0–G8 验收结果（FreeBSD 15.1 / VMware，轨道 B）
+
+轨道判定：VMware SVGA II（`0x15ad:0x0405`）在 FreeBSD 15.1 没有 KMS 驱动，
+`kldstat` 无 vmwgfx，`/dev/dri` 不存在 → **GUI 上屏项一律 ENV-BLOCKED**，
+离屏渲染与进程级验证照做。
+
+| 门禁 | 结果 | 证据 |
+| --- | --- | --- |
+| G3 编译/单测 | `cargo check --workspace --exclude aqua-uinject` 0 error；串行 `cargo test` 23 个 `test result: ok`、0 FAILED（含 `double_click…` 在低负载下通过） | `evidence/G3/{check.log,test.log,platform-test.log}` |
+| G4 GPU | ENV-BLOCKED：无 KMS，`/dev/dri` 不存在 | `evidence/G4/dri.txt` |
+| G5 niri | 补丁已内联且比 `aqua-decor.patch` 新，正/反向 apply 均不成立（以树为准）；release 构建通过，`aqua-niri --version` = `niri 26.04 (1999a0d)`；`niri msg version` ENV-BLOCKED（无会话） | `evidence/G5/{apply.log,build.log,session.txt}` |
+| G6 外壳 | 离屏出图 1512×860（445 色采样），menubar/dock 均非空；`--layer-shell` 报 `NoCompositor`（ENV-BLOCKED）；进程表含 indexd/mountd，日志无 panic | `evidence/G6/{shell.log,shot-*.bmp,procstat.txt}` |
+| G7 服务 | indexd kqueue：建文件 4s 内可查、删后消失，`--status` 含 `sqlite`；mountd：ISO→`/var/run/media/aqua/md0` 自动挂载、拔盘自动卸载并收目录；logind：`acpiconf -s 3` 返回 `Operation not supported`（无 S3，ENV-BLOCKED）；电量 ENV-BLOCKED（虚拟机无 ACPI 电池）；有线 em0 up；蓝牙/录屏/剪贴板历史无 `command -v` 后端 → UI 不渲染 | `evidence/G7/*.txt` |
+| G8 打包 | `make makesum` 成功；`make stage` 成功（9 个 bin + rc.d + portal + desktop，17 个文件）；`accept.sh` = 15 PASS / 0 FAIL / 3 ENV-BLOCKED | `evidence/G8/{makesum.log,stage.log}`、`evidence/accept.txt` |
+
+### 7.1 本机踩过的环境坑（复现时按此处理）
+
+1. **libdisplay-info 0.3 vs 0.4**：`libdisplay-info-sys 0.3.0` 要求 C 库 `<0.4`，而
+   pkg 装的是 0.4（`libdisplay-info.so.4`）。做法：把 0.3.0 装到 `/usr/local/lib`
+   （`.so.3`）+ `/opt/ldi-0.3/lib/pkgconfig`，构建时
+   `AQUA_PKG_CONFIG_PATH=/opt/ldi-0.3/lib/pkgconfig:/usr/local/libdata/pkgconfig`。
+   注意别用 `cp` 顺着已有符号链接覆盖系统 `.so.0.4.0`。
+2. **Smithay git 依赖**：需要 `54cf9c10…` 这个 commit；离线机器从宿主
+   `~/.cargo/git/db` 打包裸库塞进 guest，比走 GitHub 稳。
+3. **ports 框架**：`/usr/ports` 用
+   `git clone --depth 1 --filter=blob:none --sparse https://git.FreeBSD.org/ports.git`
+   再 `git sparse-checkout set Mk Templates Keywords` 即可，不必拉全树。
+4. **共享 target 省时间**：`make stage AQUA_SRC=/home/aqua/aqua-de
+   AQUA_CARGO_TARGET_DIR=/home/aqua/aqua-de/target` 可复用已编译产物
+   （niri 用 `target/niri` 符号链接指到 `compositor/niri/target`）。
+
+### 7.2 降级清单（与第 4 节一致，逐条落到代码/证据）
+
+- 蓝牙：`caps.bluetooth=false`，设置页与控制中心都不渲染该行；无 BlueZ（`command -v bluetoothctl` 为空）。
+- 录屏：`caps.screen_record=false`，电池页不渲染录制卡片；无 `gpu-screen-recorder`/`wl-screenrec`。
+- 剪贴板历史：`caps.clipboard_history=false`，编辑菜单不渲染「剪贴板历史…」，快捷键兜底直接返回；无 `cliphist`。
+- Wi-Fi：只显示有线（em0）状态；`wpa_supplicant` 后端留待下一版。
+- 挂起：本 VM 无 S3（`hw.acpi.supported_sleep_state` = `S1 S4 S5`），`acpiconf -s 3` 返回 ENOTSUP；实体机复测即可。
+- 电量：虚拟机无电池，`sysctl hw.acpi.battery` 不存在；实体机走 `hw.acpi.battery.life/state`。

@@ -1,0 +1,47 @@
+#!/bin/sh
+#
+# aqua_mountd —— Aqua DE 的可移动介质挂载守护（FreeBSD rc.d）
+#
+# 与 Linux 侧 systemd 单元同职：开机起一个常驻进程，插盘自动挂到
+# /var/run/media/<用户>/<label>，Finder 侧栏读这个目录。
+#
+# 启用：
+#   sysrc aqua_mountd_enable="YES"
+#   service aqua_mountd start
+
+# PROVIDE: aqua_mountd
+# REQUIRE: DAEMON
+# BEFORE:  LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=aqua_mountd
+rcvar=aqua_mountd_enable
+
+load_rc_config $name
+
+: ${aqua_mountd_enable:="NO"}
+: ${aqua_mountd_user:="aqua"}
+: ${aqua_mountd_rundir:="/var/run/aqua"}
+
+pidfile="${aqua_mountd_rundir}/${name}.pid"
+command="/usr/sbin/daemon"
+procname="%%PREFIX%%/bin/aqua-mountd"
+command_args="-p ${pidfile} -f -u ${aqua_mountd_user} ${procname}"
+
+required_dirs="${aqua_mountd_rundir}"
+
+aqua_mountd_prestart()
+{
+	# 运行目录是 tmpfs（/var/run），开机要重建。
+	if [ ! -d "${aqua_mountd_rundir}" ]; then
+		install -d -m 0755 -o "${aqua_mountd_user}" -g "${aqua_mountd_user}" \
+			"${aqua_mountd_rundir}"
+	fi
+	if [ ! -d /var/run/media ]; then
+		install -d -m 0755 /var/run/media
+	fi
+}
+
+run_rc_command "$1"
