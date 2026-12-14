@@ -19,11 +19,12 @@
 
 ## 改动清单
 
-`master..freebsd-port`：51 个文件，+1969 / −465 行（不含 `packaging/freebsd/` 与 `REPORT.md`，
+`master..freebsd-port`：51 个文件，+2010 / −465 行（不含 `packaging/freebsd/`、`REPORT.md` 与 `evidence/`，
 它们随 G8 提交）。逐文件如下：
 
 | 文件 | 行数 |
-| --- | --- || `Cargo.toml` | +1 / -0 |
+| --- | --- |
+| `Cargo.toml` | +1 / -0 |
 | `crates/aqua-bridge/src/lib.rs` | +6 / -6 |
 | `crates/aqua-indexd/Cargo.toml` | +8 / -2 |
 | `crates/aqua-indexd/src/main.rs` | +27 / -6 |
@@ -52,7 +53,7 @@
 | `crates/aqua-services/src/power/mod.rs` | +7 / -20 |
 | `crates/aqua-services/src/record/options.rs` | +5 / -1 |
 | `crates/aqua-services/src/system/usage.rs` | +17 / -8 |
-| `docs/freebsd.md` | +129 / -0 |
+| `docs/freebsd.md` | +170 / -0 |
 | `shell/aqua-shell/Cargo.toml` | +1 / -0 |
 | `shell/aqua-shell/src/app.rs` | +45 / -46 |
 | `shell/aqua-shell/src/apps/finder.rs` | +9 / -19 |
