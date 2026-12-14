@@ -1003,10 +1003,13 @@ fn edit(app: &App) -> Menu {
         Item::Separator,
         // 托盘和剪贴板都是「系统级」的（不属于哪个应用），放在 Edit 底部，
         // 和 macOS 的「剪贴板历史」第三方工具位置一致。
-        Item::action(
+        // 没有 cliphist 的平台（FreeBSD 首版）直接不渲染入口。
+        Item::maybe(
             t("剪贴板历史…", "Clipboard History…"),
             Some("⌃⌘V"),
-            Command::ClipboardHistory,
+            aqua_platform::caps::caps()
+                .clipboard_history
+                .then_some(Command::ClipboardHistory),
         ),
         Item::action(
             t("表情与符号…", "Emoji & Symbols…"),

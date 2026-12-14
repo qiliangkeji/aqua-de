@@ -1356,9 +1356,9 @@ impl App {
         }
         // 标记只在 Linux 上落：Windows 没有「崩溃后被守护进程拉起来」这条路，
         // 落一个文件反而会让截图 / 本地跑起来直接进锁屏。
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let marker = Some(lock_marker_path());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let marker: Option<std::path::PathBuf> = None;
         self.lock_at(marker.as_deref());
     }
@@ -1390,9 +1390,9 @@ impl App {
 
     /// 回到桌面：清密码、清错误，并把锁屏标记删掉。
     pub fn unlock(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let marker = Some(lock_marker_path());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let marker: Option<std::path::PathBuf> = None;
         self.unlock_at(marker.as_deref());
     }
@@ -1500,7 +1500,7 @@ impl App {
         self.lock_error = None;
         self.lock_busy = false;
         self.close_overlays();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             let lock = lock_marker_path();
             let Some(dir) = lock.parent() else {
@@ -1530,9 +1530,9 @@ impl App {
 
     /// 启动时如果上次是锁屏状态崩的，接着锁。
     pub fn resume_lock_if_marked(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let marker = Some(lock_marker_path());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let marker: Option<std::path::PathBuf> = None;
         self.resume_lock_if_marked_at(marker.as_deref());
     }
@@ -2004,15 +2004,7 @@ impl App {
                     "awake"
                 };
                 let uptime = self.started.elapsed().as_secs();
-                let rss_kb = std::fs::read_to_string("/proc/self/status")
-                    .ok()
-                    .and_then(|status| {
-                        status
-                            .lines()
-                            .find(|line| line.starts_with("VmRSS:"))
-                            .and_then(|line| line.split_whitespace().nth(1))
-                            .and_then(|value| value.parse::<u64>().ok())
-                    })
+                let rss_kb = aqua_platform::sysinfo::self_rss_kb()
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| "unknown".to_string());
                 let log = crate::config::logs_dir().join("aqua-shell.log");
@@ -2457,6 +2449,11 @@ impl App {
 
     /// 剪贴板历史浮层：开的时候向桥要一次最新历史（cliphist 现查）。
     fn toggle_clipboard(&mut self) {
+        // FreeBSD 首版没有 cliphist：入口在菜单里已隐藏，这里再兜一层，
+        // 免得快捷键把一块没有数据的浮层翻出来。
+        if !aqua_platform::caps::caps().clipboard_history {
+            return;
+        }
         self.clipboard_open = !self.clipboard_open;
         self.clipboard_hover = None;
         if self.clipboard_open {
@@ -14081,7 +14078,7 @@ fn main() {
     /// 打开 / 关闭网络时间。timedatectl 在 Live 镜像里没有 systemd 可用，
     /// 那种系统上交给 chrony 的 online/offline。
     fn request_ntp_change(&mut self, enabled: bool) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             let has_systemd = std::path::Path::new("/run/systemd/system").exists();
             let (program, args): (&str, Vec<&str>) = match (enabled, has_systemd) {
@@ -14092,7 +14089,7 @@ fn main() {
             };
             self.spawn_pkexec(program, &args);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             let _ = enabled;
             self.notify(
@@ -14105,7 +14102,7 @@ fn main() {
     /// 追加一台 NTP 服务器（chrony）。systemd-timesyncd 不读这里，
     /// 设置页已经写明了——不假装能改。
     fn request_ntp_server(&mut self, server: &str) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             if !std::path::Path::new("/run/systemd/system").exists() {
                 self.spawn_pkexec("chronyc", &["add", "server", server, "iburst"]);
@@ -14119,14 +14116,14 @@ fn main() {
                 );
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             let _ = server;
         }
     }
 
     /// `pkexec <program> <args…>`：异步起进程，失败只报一句。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn spawn_pkexec(&mut self, program: &str, args: &[&str]) {
         match std::process::Command::new("pkexec")
             .arg(program)
@@ -14152,7 +14149,7 @@ fn main() {
     /// 改系统时间/时区要 root：走 `pkexec timedatectl …`，由外壳的 polkit
     /// 代理弹授权卡片。命令是异步 spawn 的，不阻塞渲染线程。
     fn request_time_change(&mut self, args: Vec<&str>, detail: &str) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             // Live 镜像没有 systemd 当 PID1：`timedatectl set-ntp true` 只会失败。
             // NTP 由 /init 拉起的 chronyd 负责，这里直接让它 step 一次。
@@ -14188,7 +14185,7 @@ fn main() {
                 ),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             let _ = args;
             self.notify(
@@ -16073,7 +16070,7 @@ fn main() {
 ///
 /// 测试和 Windows 预览里没有这些外部程序，一律放行，保持原有命令断言。
 pub fn command_available(program: &str) -> bool {
-    if cfg!(test) || !cfg!(target_os = "linux") {
+    if cfg!(test) || !cfg!(any(target_os = "linux", target_os = "freebsd")) {
         return true;
     }
     std::process::Command::new("sh")
@@ -16424,27 +16421,9 @@ pub fn lock_marker_path() -> std::path::PathBuf {
 /// 没有这个节点，返回 `None`，调用方就不要做合盖判断。
 /// 每次只读一个几十字节的文件，一秒一次可以接受。
 pub fn read_lid_closed() -> Option<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        let dir = std::fs::read_dir("/proc/acpi/button/lid").ok()?;
-        for entry in dir.filter_map(|entry| entry.ok()) {
-            let state = entry.path().join("state");
-            let Ok(text) = std::fs::read_to_string(state) else {
-                continue;
-            };
-            // 内容形如 `state:      open` / `state:      closed`
-            let value = text
-                .split_once(':')
-                .map(|(_, value)| value.trim())
-                .unwrap_or(text.trim());
-            return Some(value.eq_ignore_ascii_case("closed"));
-        }
-        None
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    // 合盖状态按平台读：Linux 是 `/proc/acpi/button/lid/*/state`，
+    // FreeBSD 是 `hw.acpi.lid_switch_state`，都在 aqua-platform 里。
+    aqua_platform::sysinfo::lid_closed()
 }
 
 /// 设置里的录屏目录（展开 `~`）；空 = 让桥落回 `~/Videos`。

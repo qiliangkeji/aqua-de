@@ -19,14 +19,14 @@ static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
 
 /// 菜单栏/设置里「有没有可用的输入法」也只问一次：每帧 `which fcitx5`
 /// 会把状态区拖慢，而装没装输入法在一次会话里不会变。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 static AVAILABLE: Mutex<Option<bool>> = Mutex::new(None);
 
 /// 没有 fcitx5 profile 时写的那一份：键盘 US + 拼音，**默认拼音**。
 ///
 /// 以前默认 IM 指向 keyboard-us：镜像装好拼音、用户也能看到「输入法」，
 /// 但一启动就是英文，打字只会出字母——「输入法不支持中文」就是这么来的。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const DEFAULT_PROFILE: &str = "\
 [Groups/0]
 Name=Default
@@ -80,7 +80,7 @@ pub fn current() -> Option<String> {
     value
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn query() -> Option<String> {
     let output = command("fcitx5-remote").arg("-n").output().ok()?;
     if !output.status.success() {
@@ -90,13 +90,13 @@ fn query() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn query() -> Option<String> {
     None
 }
 
 /// `PATH` 里有这个可执行文件吗？（不真的启动它）
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn binary_exists(name: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
@@ -105,7 +105,7 @@ fn binary_exists(name: &str) -> bool {
 
 /// 起 fcitx5 的小工具命令：系统路径里有就走绝对路径，避免 systemd /
 /// niri `spawn` 给的 PATH 比登录 shell 短。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn command(name: &str) -> std::process::Command {
     let absolute = format!("/usr/bin/{name}");
     if std::path::Path::new(&absolute).is_file() {
@@ -117,7 +117,7 @@ fn command(name: &str) -> std::process::Command {
 
 /// fcitx5 有没有装。菜单栏/设置只在装了的时候显示中文输入入口。
 pub fn available() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let mut cached = AVAILABLE.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some(value) = *cached {
@@ -129,7 +129,7 @@ pub fn available() -> bool {
         *cached = Some(value);
         value
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         false
     }
@@ -137,7 +137,7 @@ pub fn available() -> bool {
 
 /// 拼音引擎在不在这台机器上（fcitx5-chinese-addons）。
 pub fn pinyin_installed() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         // 常见路径；不同发行版多包一层的用 `/usr/lib/*/fcitx5/...`，这里一并找。
         if std::path::Path::new("/usr/share/fcitx5/addon/pinyin.conf").is_file() {
@@ -150,13 +150,13 @@ pub fn pinyin_installed() -> bool {
             .flatten()
             .any(|entry| entry.path().join("fcitx5/pinyin.conf").is_file())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         false
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn profile_path() -> Option<std::path::PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
@@ -171,7 +171,7 @@ fn profile_path() -> Option<std::path::PathBuf> {
 ///
 /// 不覆盖已有文件：用户自己调过输入源顺序，外壳只负责保证「至少有一个
 /// 中文入口」，不是每次启动都把配置改回去。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn ensure_profile() {
     let Some(path) = profile_path() else {
         return;
@@ -189,7 +189,7 @@ fn ensure_profile() {
 ///
 /// 真机上会话入口会先启动它，但 `aqua-shell` 也可能被单独运行，或 fcitx5
 /// 被 `--replace` 重启后没起来。每次点「拼音」都确保一次，失败就返回 false。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn ensure_running() -> bool {
     if current().is_some() {
         return true;
@@ -226,13 +226,13 @@ pub fn ensure_running() -> bool {
     current().is_some()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn ensure_running() -> bool {
     false
 }
 
 /// 切到某个 fcitx5 输入源（`pinyin` / `keyboard-us` …），并激活它。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn switch_to(name: &str) -> bool {
     if !ensure_running() {
         return false;
@@ -248,7 +248,7 @@ pub fn switch_to(name: &str) -> bool {
     switched
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn switch_to(_name: &str) -> bool {
     false
 }
@@ -259,13 +259,13 @@ pub fn use_pinyin() -> bool {
 }
 
 /// 菜单栏/状态菜单的「英文键盘」：收起输入法，走 xkb 布局。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn use_english() {
     let _ = command("fcitx5-remote").arg("-c").status();
     clear_cache();
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn use_english() {}
 
 /// 按 settings 的 `ime_enabled` 起 / 停 fcitx5。
@@ -274,7 +274,7 @@ pub fn use_english() {}
 /// 生效。`fcitx5-remote -r` 是官方给的「重载配置」，比重启进程轻；没有这个
 /// 子命令时退到 `-e`（退出）再拉起。都没有（没装 fcitx5）就静默返回。
 pub fn restart(enabled: bool) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         if !enabled {
             let _ = command("fcitx5-remote").arg("-e").status();
@@ -293,7 +293,7 @@ pub fn restart(enabled: bool) {
                 .spawn();
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         let _ = enabled;
     }
@@ -304,7 +304,7 @@ pub fn restart(enabled: bool) {
 
 /// 中/英切换；没装 fcitx5 时什么也不做。
 pub fn toggle() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let _ = command("fcitx5-remote")
             .arg("-t")

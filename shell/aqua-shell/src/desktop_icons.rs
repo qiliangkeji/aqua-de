@@ -1373,31 +1373,25 @@ pub fn external_volumes() -> Vec<PathBuf> {
     found
 }
 
-/// 这个目录是不是 `/proc/self/mountinfo` 里的挂载点。
+/// 这个目录是不是挂载表里的挂载点。
 ///
-/// mountinfo 的第五列是挂载点，空格/制表符/反斜杠会被转义成 `\040` 等八进制。
+/// 挂载点由平台层给出（Linux 是 procfs 的 mountinfo，FreeBSD 是
+/// getmntinfo(3)），转义已经处理完，这里只做字符串比对。
 fn is_mount_point(path: &Path) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
-        let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
-            return false;
-        };
-        let target = path.to_string_lossy();
-        text.lines().any(|line| {
-            line.split_whitespace()
-                .nth(4)
-                .map(unescape_mount)
-                .is_some_and(|mount| mount == target)
-        })
+        aqua_platform::sysinfo::mounts()
+            .iter()
+            .any(|mount| mount.target == path)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         let _ = path;
         false
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn unescape_mount(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

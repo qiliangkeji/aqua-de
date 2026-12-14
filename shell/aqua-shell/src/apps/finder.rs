@@ -4011,7 +4011,7 @@ pub fn sidebar_resizer(id: u64) -> Element<'static, Message> {
 /// 侧栏的挂载快照：GVfs 服务器、`/proc/mounts` 里的网络挂载、本机/外接卷。
 ///
 /// 这些以前都在 `Finder::view` 里现读现扫：每次点击、滚动、输入都会
-/// `read_to_string("/proc/mounts")` + 扫 4 个挂载根 + 对每个网络挂载
+/// 解析挂载表 + 扫 4 个挂载根 + 对每个网络挂载
 /// `is_dir()`。本地盘上这是浪费；碰上失效的 NFS/SMB 挂载，`is_dir()` 能在
 /// UI 线程里阻塞好几秒——表现就是「Finder 每次点击都卡一下」，profile 里
 /// 还看不出来（时间都在 syscall）。
@@ -4332,36 +4332,26 @@ fn network_places() -> Vec<(String, PathBuf)> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let Ok(text) = std::fs::read_to_string("/proc/mounts") else {
-            return Vec::new();
-        };
+        // 挂载表按平台取：Linux 解析 procfs 的 mounts（`\040` 转义空格），
+        // FreeBSD 走 getmntinfo(3)，字段已经解好转义，两边都归一到 Mount。
         let mut out = Vec::new();
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(_device) = parts.next() else {
-                continue;
-            };
-            let Some(mount) = parts.next() else {
-                continue;
-            };
-            let Some(fs) = parts.next() else {
-                continue;
-            };
+        for aqua_platform::sysinfo::Mount { source: _, target, fstype } in
+            aqua_platform::sysinfo::mounts()
+        {
+            let fs = fstype.as_str();
             let is_network = matches!(fs, "cifs" | "smb3" | "nfs" | "nfs4" | "sshfs")
                 || fs.starts_with("fuse.sshfs");
             if !is_network {
                 continue;
             }
-            // /proc/mounts 把空格写成 `\040`
-            let mount = mount.replace("\\040", " ");
-            let path = PathBuf::from(&mount);
+            let path = target;
             if !path.is_dir() {
                 continue;
             }
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| mount.clone());
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
             out.push((name, path));
         }
         out

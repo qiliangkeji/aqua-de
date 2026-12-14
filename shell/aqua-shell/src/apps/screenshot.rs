@@ -22,7 +22,7 @@ use iced::widget::{column, container, image as picture, mouse_area, row, stack};
 use iced::{Alignment, Color, Element, Length, Point, Rectangle, Size};
 
 use crate::app::{App, Message};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::config;
 use crate::i18n::{t, t_fmt};
 
@@ -798,7 +798,7 @@ impl<'a> canvas::Program<Message> for Painter<'a> {
 }
 
 /// 截屏文件落在设置里的目录；没配就还是 `~/Pictures/Screenshots`。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn capture_dir() -> PathBuf {
     let configured = config::load().screenshot_dir;
     let configured = configured.trim();
@@ -810,7 +810,7 @@ fn capture_dir() -> PathBuf {
         .unwrap_or_else(|| config::config_dir().join("Screenshots"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn capture_path() -> Result<PathBuf, String> {
     let dir = capture_dir();
     std::fs::create_dir_all(&dir).map_err(|error| {
@@ -830,7 +830,7 @@ fn capture_path() -> Result<PathBuf, String> {
 /// 不让界面以为“截了一张空图”。`grim`/`slurp` 由 `tools/rootfs-tools.sh`
 /// 装进镜像，所以这里只做运行时探测，不内置抓屏后端。
 pub fn capture(region: bool) -> Result<PathBuf, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let path = capture_path()?;
         let output = if region {
@@ -876,7 +876,7 @@ pub fn capture(region: bool) -> Result<PathBuf, String> {
         }
         Ok(path)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         let _ = region;
         Err(t(

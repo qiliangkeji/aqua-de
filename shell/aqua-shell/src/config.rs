@@ -1343,11 +1343,11 @@ pub fn data_home() -> PathBuf {
 /// 这样 Nautilus、Thunar 等文件管理器能看到同一批回收站内容；
 /// Windows 预览没有 XDG，仍用配置目录里的 `Trash`。
 pub fn trash_dir() -> PathBuf {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         data_home().join("Trash/files")
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         config_dir().join("Trash")
     }
@@ -1356,11 +1356,11 @@ pub fn trash_dir() -> PathBuf {
 /// XDG Trash 的 `info` 目录：每个被删文件对应一个 `.trashinfo`，
 /// 记录原始路径与删除时间。非 Linux 平台只作为索引目录。
 pub fn trash_info_dir() -> PathBuf {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         data_home().join("Trash/info")
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         config_dir().join("TrashInfo")
     }
@@ -1549,7 +1549,7 @@ pub fn trash_index_path() -> PathBuf {
 }
 
 /// 按 XDG Trash 规范编码 `Path=`：只保留非保留字符与 `/`，其余按 UTF-8 字节转 `%XX`。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn encode_trash_path(path: &Path) -> String {
     let mut out = String::new();
     for byte in path.to_string_lossy().as_bytes() {
@@ -1563,7 +1563,7 @@ fn encode_trash_path(path: &Path) -> String {
     out
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn decode_trash_path(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1585,13 +1585,13 @@ fn decode_trash_path(text: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn trash_info_path(name: &str) -> PathBuf {
     trash_info_dir().join(format!("{name}.trashinfo"))
 }
 
 /// 写一份 `.trashinfo`，让其他文件管理器也能识别这条回收站记录。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn write_trash_info(name: &str, original: &Path) -> Result<(), String> {
     ensure_dir(&trash_info_dir()).map_err(|error| error.to_string())?;
     let body = format!(
@@ -1602,7 +1602,7 @@ fn write_trash_info(name: &str, original: &Path) -> Result<(), String> {
     crate::atomic::write(&trash_info_path(name), body.as_bytes()).map_err(|error| error.to_string())
 }
 /// 读 `.trashinfo` 里的 `Path=`（其他文件管理器删进来的条目只有这个文件）。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn read_trash_info(name: &str) -> Option<PathBuf> {
     let text = std::fs::read_to_string(trash_info_path(name)).ok()?;
     text.lines()
@@ -1632,7 +1632,7 @@ pub fn clear_trash_info() {
 /// 但 Finder 的废纸篓已经指向新路径。只在 Linux 上做；失败了就保留旧目录，
 /// 不阻塞启动。
 pub fn migrate_legacy_trash() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let legacy = config_dir().join("Trash");
         if !legacy.is_dir() {
@@ -1794,7 +1794,7 @@ pub fn remember_trash_origin(trashed: &Path, original: &Path) -> Result<(), Stri
     write_trash_index(&entries)?;
     // XDG 规范要求每个回收站条目有一份 `info/<name>.trashinfo`；
     // 其他文件管理器靠它显示原名/原路径，缺了就只看到一个孤立文件。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     write_trash_info(&name, original)?;
     Ok(())
 }
@@ -1810,18 +1810,18 @@ pub fn take_trash_origin(name: &str) -> Option<PathBuf> {
         // 这里失败只会让索引多留一条旧记录，不影响文件本身；放回流程
         // 已经在做真正的搬动，下一次移入废纸篓会覆盖同名记录。
         let _ = write_trash_index(&entries);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let _ = std::fs::remove_file(trash_info_path(name));
         return Some(origin);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let origin = read_trash_info(name)?;
         let _ = std::fs::remove_file(trash_info_path(name));
         return Some(origin);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     None
 }
 

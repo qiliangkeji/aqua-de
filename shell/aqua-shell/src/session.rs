@@ -6,7 +6,7 @@
 //!
 //! 本文件同时是**空闲分级**的落点（W6）：分档策略是纯函数（[`IdleLadder`]），
 //! 由 `App::Tick` 每秒问一次「现在到哪一档了」，到了就压暗 / 锁屏 / 睡眠。
-//! 策略不放在 `aqua-services::idle` 里：那个模块整套 `cfg(target_os = "linux")`，
+//! 策略不放在 `aqua-services::idle` 里：那个模块整套 `cfg(any(target_os = "linux", target_os = "freebsd"))`，
 //! 外壳在 Windows 上也要编译、也要单测这条梯子。
 
 use std::time::Duration;

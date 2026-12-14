@@ -1497,13 +1497,13 @@ pub fn candidate_packages() -> Vec<PathBuf> {
 
 /// 装一个 `.deb`：`pkexec apt-get install -y <file>`，依赖交给 apt。
 pub fn install_deb(path: &Path) -> Result<String, String> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         let _ = path;
         return Err("只在 Linux 上可用".to_string());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let name = deb_package_name(path)?;
         let output = elevated(
@@ -1600,13 +1600,13 @@ pub fn install_appimage(path: &Path) -> Result<String, String> {
 pub fn uninstall(app: &InstalledApp) -> Result<String, String> {
     match app.kind {
         AppKind::Deb => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             {
                 let output = elevated("apt-get", &["remove", "-y", app.name.as_str()])?;
                 forget_app(app)?;
                 return Ok(format!("已卸载 {}。\n{}", app.name, tail(&output, 4)));
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
             {
                 return Err("只在 Linux 上可用".to_string());
             }
@@ -1816,7 +1816,7 @@ fn running_as_root() -> bool {
 ///
 /// 装/回滚都要往 `/` 上写，普通用户直接跑只会在 `create_dir_all` 那儿拿到
 /// 一句 `Permission denied`——CLI 不该把这种内核错误当答案丢给用户。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn escalate(args: &[String]) -> Option<i32> {
     let exe = std::env::current_exe().ok()?;
     let status = std::process::Command::new("pkexec")
@@ -1838,7 +1838,7 @@ pub fn cli(flags: &[String]) -> bool {
 
     // 装/回滚要写 `/`：普通用户就别让人看 `Permission denied` 了，先提权。
     if matches!(verb, "install" | "rollback") && !running_as_root() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         match escalate(&args) {
             // 0 = 装好了；非 0 就把 pkexec 的退出码原样带出去，另补一句人能看懂的解释：
             // 无 polkit 的机器（容器、Live）上 pkexec 只会吐 `Error getting authority`。
@@ -1856,7 +1856,7 @@ pub fn cli(flags: &[String]) -> bool {
                 std::process::exit(1);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             eprintln!("系统更新只在 Linux 上可用");
             std::process::exit(1);

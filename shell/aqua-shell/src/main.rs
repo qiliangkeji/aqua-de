@@ -914,7 +914,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --layer-shell：Linux 上真的按表面建 layer surface（每块一个 UiRuntime）。
     // Windows 上这个开关没有意义，写个说明文件就退。
     if has("--layer-shell") {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             let mut app = app::App::launch(design, cc, spotlight);
             if nc {
@@ -932,7 +932,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             let _ = std::fs::write(
                 "E:\\macos\\aqua-de\\layer-shell.error.txt",

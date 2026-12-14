@@ -43,7 +43,7 @@ pub fn apply(settings: &Settings) {
     }
     let theme = Theme::from_settings(settings);
     write_portal_theme(theme);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         write_gtk_settings(theme);
         update_gsettings(theme);
@@ -66,7 +66,7 @@ fn write_portal_theme(theme: Theme) {
     let _ = crate::atomic::write(&theme_path(), body.as_bytes());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn write_gtk_settings(theme: Theme) {
     let Some(home) = config::home() else {
         return;
@@ -79,7 +79,7 @@ fn write_gtk_settings(theme: Theme) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn merge_ini(path: &std::path::Path, theme: Theme) -> std::io::Result<()> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
@@ -122,7 +122,7 @@ fn set_ini_key(lines: &mut Vec<String>, key: &str, value: &str) {
 ///
 /// `accent-color` 只有 GNOME 47+ 的 schema 才有；旧镜像上会失败，
 /// 失败就当没有这个键，不影响深浅色。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn update_gsettings(theme: Theme) {
     let scheme = if theme.dark { "prefer-dark" } else { "default" };
     let gtk_theme = if theme.dark {

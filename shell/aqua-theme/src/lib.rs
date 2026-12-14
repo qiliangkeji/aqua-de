@@ -87,15 +87,15 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 /// Linux 上不能写死 Windows 的 Segoe UI——目标 rootfs 里根本没有这个字体，
 /// fontconfig 会退回 DejaVu，字宽和行高都会跟设计稿对不上。ISO 现在随包带
 /// Inter（`fonts-inter`），拉丁字形和 SF Pro 最接近；中文由 Noto Sans CJK 兜底。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub const FAMILY_FALLBACK: &str = "Inter";
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub const FAMILY_FALLBACK: &str = "Segoe UI";
 
 /// 大标题在 Windows 上用 Display 变体；Linux 上 Inter 没有单独 family。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub const FAMILY_DISPLAY: &str = "Inter";
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub const FAMILY_DISPLAY: &str = "Segoe UI Variable Display";
 
 /// 正文字体（13pt 档）

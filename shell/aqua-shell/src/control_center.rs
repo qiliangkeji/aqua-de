@@ -203,18 +203,23 @@ pub fn view(app: &App) -> Element<'_, Message> {
             keyboard && focus == Some(0),
             keyboard && focus == Some(1),
         ),
-        toggle_row(
-            app,
-            Sym::BLUETOOTH,
-            t("蓝牙", "Bluetooth"),
-            cc.bluetooth_text(),
-            cc.bluetooth,
-            Some(Toggle::Bluetooth),
-            Some(Expand::Bluetooth),
-            expanded == Some(Expand::Bluetooth),
-            keyboard && focus == Some(2),
-            keyboard && focus == Some(3),
-        ),
+        // 没有 BlueZ（FreeBSD 首版）就不渲染蓝牙行。
+        if aqua_platform::caps::caps().bluetooth {
+            toggle_row(
+                app,
+                Sym::BLUETOOTH,
+                t("蓝牙", "Bluetooth"),
+                cc.bluetooth_text(),
+                cc.bluetooth,
+                Some(Toggle::Bluetooth),
+                Some(Expand::Bluetooth),
+                expanded == Some(Expand::Bluetooth),
+                keyboard && focus == Some(2),
+                keyboard && focus == Some(3),
+            )
+        } else {
+            aqua_ui::gap(0.0, 0.0).el()
+        },
         toggle_row(
             app,
             Sym::NETWORK,

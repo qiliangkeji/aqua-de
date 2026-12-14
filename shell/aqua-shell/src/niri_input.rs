@@ -206,7 +206,7 @@ pub fn user_config_path() -> PathBuf {
 }
 
 /// 把设置写进用户 niri 配置。返回实际写入的路径。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn apply(settings: &Settings) -> Result<PathBuf, String> {
     // 发行版会话把活动配置交给 NIRI_CONFIG（用户可写、niri 监视它，改完热重载）；
     // Live 镜像没有这个变量，仍以 /etc/niri/config.kdl 为底稿写用户配置。
@@ -288,7 +288,7 @@ pub fn write_ime_profile(settings: &Settings) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn apply(_settings: &Settings) -> Result<PathBuf, String> {
     Err("只在 Linux 的 niri 会话里可用".to_string())
 }

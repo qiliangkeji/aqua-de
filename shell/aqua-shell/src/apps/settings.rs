@@ -652,7 +652,7 @@ impl Model {
 
     /// 取消当前用户所有打印任务；再刷一次队列让页面反映结果。
     pub fn cancel_print_jobs(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             match std::process::Command::new("/usr/bin/cancel")
                 .arg("-a")
@@ -682,7 +682,7 @@ impl Model {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             self.printer_notice =
                 Some(t("只在 Linux 会话里可用", "Only available on Linux").to_string());
@@ -704,7 +704,7 @@ impl Model {
             return;
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             let model = if model.is_empty() {
                 "everywhere"
@@ -733,7 +733,7 @@ impl Model {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             self.printer_notice =
                 Some(t("只在 Linux 会话里可用", "Only available on Linux").to_string());
@@ -745,7 +745,7 @@ impl Model {
         if name.trim().is_empty() {
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             match run_lpadmin(&["-x", name]) {
                 Ok(()) => {
@@ -766,7 +766,7 @@ impl Model {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             self.printer_notice =
                 Some(t("只在 Linux 会话里可用", "Only available on Linux").to_string());
@@ -778,7 +778,7 @@ impl Model {
         if name.trim().is_empty() {
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
             match run_lpadmin(&["-d", name]) {
                 Ok(()) => {
@@ -799,7 +799,7 @@ impl Model {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
             self.printer_notice =
                 Some(t("只在 Linux 会话里可用", "Only available on Linux").to_string());
@@ -842,7 +842,7 @@ fn validate_printer_input(name: &str, uri: &str) -> Option<String> {
 
 /// 调 `lpadmin`。live 镜像里 aqua 在 `lpadmin` 组，直接走本机 CUPS 授权；
 /// 找不到命令时把尝试过的路径写进错误，避免只报一个 ENOENT。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn run_lpadmin(args: &[&str]) -> Result<(), String> {
     let mut last_error = None;
     for path in ["/usr/sbin/lpadmin", "/usr/bin/lpadmin"] {
@@ -1181,7 +1181,7 @@ fn notes_count() -> usize {
 }
 
 fn read_time_status() -> Option<String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         if let Ok(output) = std::process::Command::new("timedatectl")
             .args(["show", "-p", "NTP", "-p", "NTPSynchronized", "--value"])
@@ -1250,7 +1250,7 @@ fn read_time_status() -> Option<String> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         None
     }
@@ -1287,7 +1287,7 @@ pub fn proxy_endpoint(raw: &str) -> Result<Option<(String, u16)>, String> {
     Ok(Some((host.to_string(), port)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn gsettings_set(key: &str, value: &str) -> Result<(), String> {
     let out = std::process::Command::new("gsettings")
         .args(["set", "org.gnome.system.proxy", key, value])
@@ -1312,7 +1312,7 @@ fn gsettings_set(key: &str, value: &str) -> Result<(), String> {
 /// 把设置页的代理写进 GIO/GTK 共用的 `org.gnome.system.proxy`。
 /// 这是桌面会话里 GTK、Firefox（系统代理模式）与多数 libsoup 应用认的入口；
 /// 命令行工具仍各自读 `http_proxy`，设置页不越权改用户 shell 环境。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn apply_proxy(settings: &config::Settings) -> Result<(), String> {
     if !settings.proxy_enabled {
         return gsettings_set("mode", "none");
@@ -1386,14 +1386,14 @@ pub fn apply_proxy(settings: &config::Settings) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn apply_proxy(_settings: &config::Settings) -> Result<(), String> {
     Err(t("只在 Linux 会话里可用", "Only available on Linux").to_string())
 }
 
 /// 读 CUPS 的打印机与队列。`lpstat` 是唯一可靠来源；没有它时把错误原样
 /// 交给设置页显示，而不是装作「没有打印机」。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn read_printers() -> Result<(Vec<PrinterInfo>, Option<String>), String> {
     let printers = std::process::Command::new("/usr/bin/lpstat")
         .args(["-p", "-d", "-v"])
@@ -1418,7 +1418,7 @@ fn read_printers() -> Result<(Vec<PrinterInfo>, Option<String>), String> {
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn read_printers() -> Result<(Vec<PrinterInfo>, Option<String>), String> {
     Err(t("只在 Linux 会话里可用", "Only available on Linux").to_string())
 }
@@ -3955,9 +3955,11 @@ fn network<'a>(app: &'a App, model: &'a Model, id: u64) -> Element<'a, Message> 
             proxy_form.el(),
         ),
         aqua_ui::gap(0.0, 12.0),
-        card(
-            app,
-            t("蓝牙", "Bluetooth"),
+        // 没有 BlueZ（FreeBSD 首版）就不渲染这块入口：点了也只有空列表。
+        if aqua_platform::caps::caps().bluetooth {
+            card(
+                app,
+                t("蓝牙", "Bluetooth"),
             Some(
                 t(
                     "开关走 BlueZ；这里可以扫描、配对、连接、断开，已配对设备可以移除配对。",
@@ -3984,7 +3986,10 @@ fn network<'a>(app: &'a App, model: &'a Model, id: u64) -> Element<'a, Message> 
             ]
             .spacing(0.0)
             .el(),
-        ),
+            )
+        } else {
+            aqua_ui::gap(0.0, 0.0).el()
+        },
     ]
     .spacing(0.0)
     .el()
@@ -4810,22 +4815,17 @@ fn gesture_row<'a>(
     .el()
 }
 
-/// 有没有触控板：读 `/proc/bus/input/devices` 的名字。
+/// 有没有触控板：由平台层扫输入设备名（Linux 读 procfs 的 input 表，
+/// FreeBSD 走 evdev 的 EVIOCGNAME）。
 ///
 /// 只用来在页面上说实话（「未检测到触控板」），不阻止写配置——
 /// 用户可能正在给另一台机器准备设置。
 fn touchpad_present() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
-        if let Ok(text) = std::fs::read_to_string("/proc/bus/input/devices") {
-            let lower = text.to_ascii_lowercase();
-            return lower.contains("touchpad")
-                || lower.contains("trackpad")
-                || lower.contains("synaptics");
-        }
-        false
+        aqua_platform::sysinfo::touchpad_present().unwrap_or(false)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         false
     }
@@ -5287,7 +5287,12 @@ fn battery<'a>(app: &'a App, model: &'a Model, id: u64) -> Element<'a, Message> 
             .el(),
         ),
         aqua_ui::gap(0.0, 12.0),
-        record_card(app, model, id),
+        // 没有录制后端（FreeBSD 无 gpu-screen-recorder）就不渲染入口。
+        if aqua_platform::caps::caps().screen_record {
+            record_card(app, model, id)
+        } else {
+            aqua_ui::gap(0.0, 0.0).el()
+        },
         aqua_ui::gap(0.0, 12.0),
         card(
             app,
@@ -7571,18 +7576,12 @@ fn persisted_scope() -> Option<String> {
     Some(names.join("、"))
 }
 
-/// 当前进程常驻内存。Linux 读 `/proc/self/status`；其它平台没有这个文件，
-/// 明确写「不可用」而不是编一个数。
+/// 当前进程常驻内存。平台层给峰值 RSS（Linux 读 procfs 的 status，
+/// FreeBSD 走 getrusage(2)）；拿不到时明确写「不可用」而不是编一个数。
 fn memory_usage() -> String {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
-            && let Some(kb) = status
-                .lines()
-                .find(|line| line.starts_with("VmRSS:"))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|value| value.parse::<u64>().ok())
-        {
+        if let Some(kb) = aqua_platform::sysinfo::self_rss_kb() {
             return format!("{:.1} MB", kb as f64 / 1024.0);
         }
     }

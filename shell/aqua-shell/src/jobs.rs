@@ -749,7 +749,7 @@ fn install_in_background(bundle: &std::path::Path) -> Result<crate::update::Inst
         return crate::update::install_bundle(bundle);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let exe = std::env::current_exe()
             .map_err(|error| format!("拿不到自己的路径，没法提权：{error}"))?;
@@ -790,7 +790,7 @@ fn install_in_background(bundle: &std::path::Path) -> Result<crate::update::Inst
             })
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         let _ = bundle;
         Err("系统更新只在 Linux 上可用".to_string())
@@ -845,7 +845,7 @@ fn rollback_in_background(name: &str) -> Result<String, String> {
         return Ok(format!("已回滚 {}，恢复 {count} 个文件", point.name));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let exe = std::env::current_exe()
             .map_err(|error| format!("拿不到自己的路径，没法提权：{error}"))?;
@@ -869,7 +869,7 @@ fn rollback_in_background(name: &str) -> Result<String, String> {
             })
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         Err("回滚只在 Linux 上可用".to_string())
     }

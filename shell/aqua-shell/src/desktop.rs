@@ -128,7 +128,7 @@ fn view_impl<'a>(app: &'a App, with_wallpaper: bool) -> Element<'a, Message> {
 
     // 开机首帧 Dock 不见时，先把几何打出来：到底是没进树、算到屏幕外，
     // 还是进了树但 iced 没画。只在每个进程第一次布局时打一行，不影响运行。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         use std::sync::Once;
         static DOCK_DEBUG: Once = Once::new();

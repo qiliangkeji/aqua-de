@@ -22,24 +22,21 @@ const MIN_VEIL: f32 = 0.005;
 
 /// 有没有可控背光。
 ///
-/// 只看 `/sys/class/backlight` 下有没有设备——和 `osd.rs` 以前那段判断同源，
-/// 现在收敛到一处，避免"OSD 说不支持、scene 却在调光"这种两套口径。
+/// 交给平台层判断（Linux 看 sysfs 的 backlight 类，FreeBSD 看
+/// `dev.backlight.0.brightness`）——和 `osd.rs` 以前那段判断同源，现在收敛到
+/// 一处，避免"OSD 说不支持、scene 却在调光"这种两套口径。
 pub fn backlight_present() -> bool {
     // 调试 / 出图钩子：`AQUA_SOFT_DIM=1` 假装没有背光，用来在开发机的
     // 截图里看软件调光，也让"背光在但写不进去"的机器能手动画暗。
     if std::env::var("AQUA_SOFT_DIM").is_ok_and(|value| value == "1") {
         return false;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *PRESENT.get_or_init(|| {
-            std::fs::read_dir("/sys/class/backlight")
-                .map(|mut dir| dir.next().is_some())
-                .unwrap_or(false)
-        })
+        *PRESENT.get_or_init(aqua_platform::sysinfo::brightness_available)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         // Windows / 出图模式没有 sysfs：当作有背光，不要凭空把界面压暗。
         true
