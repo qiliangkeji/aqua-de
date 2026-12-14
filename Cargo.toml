@@ -6,6 +6,7 @@ members = [
     "shell/aqua-shell",
     "shell/aqua-niri",
     "crates/aqua-layer",
+    "crates/aqua-platform",
     "crates/aqua-services",
     "crates/aqua-bridge",
     "crates/aqua-mountd",

@@ -1,0 +1,13 @@
+[package]
+name = "aqua-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "系统接口抽象层：业务代码不直接读 /proc、/sys，也不直接调系统命令"
+
+# 这一层刻意不带任何第三方依赖：FreeBSD 上要能独立编译通过，
+# 免得再给移植增加一个「依赖装不上」的失败面。
+[dependencies]
+
+[dev-dependencies]
