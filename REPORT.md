@@ -15,7 +15,7 @@
 - 串口 console 落 `serial0.log`，SSH 接管（`192.168.74.137`）
 - GPU：VMware SVGA II，无 KMS；`kldstat` 无 i915/amdgpu/radeon/vmwgfx/virtio_gpu
 - 工具链：rustc 1.98.1、cargo 1.98.1、pkg 源 USTC quarterly、188 个包
-- 服务：dbus、seatd 常驻；字体 dejavu + noto-basic（`fc-list` 212 条）
+- 服务：dbus、seatd 常驻；字体 dejavu + noto-basic + noto-sans-sc（中文不再显示方框，`fc-list` 228 条）
 
 ## 改动清单
 
@@ -141,6 +141,9 @@ EV=/root/evidence R=/home/aqua/aqua-de sh tools/accept.sh
 - **遗留 #2：双击标题栏用例的时间敏感 flake**。并行跑时偶发超时窗
   （`aqua_last_titlebar_click`），串行 `--test-threads=1` 稳定通过；建议把判定时钟
   注入成可测参数。
+- **遗留 #3：CJK 字体需显式安装**。只装 `noto-basic` 时中文标签渲染成方框
+  （见 `evidence/G6/shot-offscreen.png`），补 `noto-sans-sc` 后正常
+  （`evidence/G6/shot-offscreen-cjk.png`）；port 依赖与装机脚本应默认带上。
 - **ENV-BLOCKED 复测**（三条，均给命令）：
 
   1. `kms`（`/dev/dri` 不存在）
