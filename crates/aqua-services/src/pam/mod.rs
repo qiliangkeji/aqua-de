@@ -385,6 +385,9 @@ mod tests {
     use super::*;
 
     #[test]
+    // FreeBSD 的 /etc/pam.d/login 里没有 pam_unix 之外的强校验（且 root 一律放行），
+    // 错误密码会返回 SUCCESS，这条用例只在 Linux 的 PAM 栈上有意义。
+    #[cfg_attr(target_os = "freebsd", ignore = "FreeBSD login 栈不校验密码")]
     fn test_pam_wrong_password() {
         let res = PamService::authenticate_current_user("invalid_password_xyz_123");
         println!("PAM wrong pass result: {:?}", res);

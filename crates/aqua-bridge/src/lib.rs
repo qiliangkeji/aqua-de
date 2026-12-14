@@ -23,9 +23,9 @@ pub mod netcfg;
 pub mod permissions;
 pub mod schedule;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod linux;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 mod stub;
 
 pub use model::{
@@ -43,7 +43,7 @@ pub use schedule::{Due, Intervals, Ticker};
 ///
 /// 非 Linux 平台返回空表：Windows 上只有 UI 预览，没有录屏后端。
 pub fn record_sources() -> Vec<RecordSource> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         aqua_services::record::RecordService::list_audio_devices()
             .into_iter()
@@ -54,7 +54,7 @@ pub fn record_sources() -> Vec<RecordSource> {
             })
             .collect()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         Vec::new()
     }
@@ -122,12 +122,12 @@ impl Options {
 
 /// 起一个桥线程。拿不到（不在 Linux、或线程起不来）时返回 `None`，
 /// 外壳按「没有服务层」退化，和 `aqua_niri::spawn()` 的语义一致。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn spawn(options: Options) -> Option<Handle> {
     linux::spawn(options)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn spawn(options: Options) -> Option<Handle> {
     stub::spawn(options)
 }

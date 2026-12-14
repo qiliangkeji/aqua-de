@@ -8,6 +8,7 @@ description = "Capsule 的服务层（音频/网络/电源/通知/托盘/剪贴�
 
 # 目录与 runtime：跨平台，Windows 上的空壳也要（`config_dir()` / `tokio_handle()`）。
 [dependencies]
+aqua-platform = { path = "../aqua-platform" }
 anyhow.workspace = true
 tokio.workspace = true
 dirs.workspace = true
@@ -15,7 +16,7 @@ serde.workspace = true
 
 # 服务层全是 Linux 的东西（D-Bus / PAM / wpctl / gpu-screen-recorder / wayland）。
 # Windows 上这些模块整个 cfg 掉，只为让 `cargo test --workspace` 还能跑。
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 futures.workspace = true
 chrono.workspace = true
 toml.workspace = true

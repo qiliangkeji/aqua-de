@@ -49,6 +49,9 @@ fn memory_usage(meminfo: &str) -> (u64, u64) {
 }
 
 async fn gpu_percent() -> Option<u8> {
+    // GPU 占用只有 Linux 的 sysfs 有（amdgpu 的 gpu_busy_percent）；FreeBSD 上
+    // 没有对应节点，直接走后面的 nvidia-smi 兜底（没有就返回 None → UI 隐藏）。
+    #[cfg(target_os = "linux")]
     if let Ok(mut entries) = tokio::fs::read_dir("/sys/class/drm").await {
         let mut maximum = None;
         while let Ok(Some(entry)) = entries.next_entry().await {
@@ -94,18 +97,24 @@ async fn gpu_percent() -> Option<u8> {
 }
 
 pub(super) async fn sample(previous: &mut Option<(u64, u64)>) -> UsageStatus {
-    let (stat, memory, gpu) = tokio::join!(
-        tokio::fs::read_to_string("/proc/stat"),
-        tokio::fs::read_to_string("/proc/meminfo"),
-        gpu_percent()
-    );
-    let current = stat.ok().and_then(|stat| cpu_times(&stat));
+    // 采样按平台走：Linux 读 `/proc/stat` + `/proc/meminfo`，FreeBSD 读
+    // `kern.cp_time` + `hw.physmem`/`vm.stats.vm.v_free_count`。
+    // 平台层是同步的（sysctl 很快），这里用 spawn_blocking 避免堵 reactor。
+    let gpu = gpu_percent().await;
+    let sampled = tokio::task::spawn_blocking(|| {
+        (
+            aqua_platform::sysinfo::cpu_times(),
+            aqua_platform::sysinfo::memory_kb(),
+        )
+    })
+    .await
+    .unwrap_or((None, None));
+    let (current, memory) = sampled;
     let cpu = previous
         .zip(current)
         .and_then(|(previous, current)| cpu_percent(previous, current));
     *previous = current;
-    let (memory_used_kib, memory_total_kib) =
-        memory.map(|value| memory_usage(&value)).unwrap_or_default();
+    let (memory_used_kib, memory_total_kib) = memory.unwrap_or((0, 0));
     UsageStatus {
         cpu,
         gpu,

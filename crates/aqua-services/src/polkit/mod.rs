@@ -33,7 +33,8 @@ fn get_username_from_uid(uid: u32) -> Option<String> {
 fn get_current_session_id() -> Option<String> {
     let env_session = std::env::var("XDG_SESSION_ID").ok();
     let env_cookie = std::env::var("XDG_SESSION_COOKIE").ok();
-    let proc_session = std::fs::read_to_string("/proc/self/sessionid").ok();
+    // 会话 ID 的读法按平台走（FreeBSD 没有 procfs 的这个节点，返回 None）。
+    let proc_session = aqua_platform::sysinfo::session_id();
     session_id_from([
         env_session.as_deref(),
         env_cookie.as_deref(),

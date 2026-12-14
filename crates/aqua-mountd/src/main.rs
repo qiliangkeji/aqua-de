@@ -8,14 +8,238 @@
 //! 用法：
 //!   aqua-mountd [--once] [--interval 2] [--base /run/media/aqua] [--uid 1000] [--gid 1000]
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn main() {
-    eprintln!("aqua-mountd 是 Linux 守护进程；这个构建只用于让 workspace 在 Windows 上能编译。");
+    eprintln!("aqua-mountd 是 Linux/FreeBSD 守护进程；这个构建只用于让 workspace 在 Windows 上能编译。");
 }
 
 #[cfg(target_os = "linux")]
 fn main() {
     linux::run();
+}
+
+#[cfg(target_os = "freebsd")]
+fn main() {
+    freebsd::run();
+}
+
+/// FreeBSD：没有 udisks2 / lsblk，按「设备节点 + getmntinfo + mount(8)」做最小集。
+///
+/// 只看可移动介质会出现的设备名（`cd*`、`md*`、`da*s*` 切片），绝不碰 `ada*`/`nvd*`
+/// 这类系统盘；挂载根是 `/var/run/media/<用户>`，卸载走 `umount(8)`。
+#[cfg(target_os = "freebsd")]
+mod freebsd {
+    use aqua_platform::sysinfo;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct Args {
+        once: bool,
+        interval: u64,
+        base: PathBuf,
+    }
+
+    fn desktop_user() -> String {
+        if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
+            for line in text.lines() {
+                let mut fields = line.split(':');
+                let name = fields.next().unwrap_or("");
+                let _password = fields.next();
+                if fields.next().and_then(|v| v.parse::<u32>().ok()) == Some(1000) && !name.is_empty()
+                {
+                    return name.to_string();
+                }
+            }
+        }
+        "aqua".to_string()
+    }
+
+    impl Default for Args {
+        fn default() -> Self {
+            Self {
+                once: false,
+                interval: 2,
+                base: PathBuf::from("/var/run/media").join(desktop_user()),
+            }
+        }
+    }
+
+    pub fn run() {
+        let args = parse_args();
+        log(&format!(
+            "start pid={} base={} interval={}s",
+            std::process::id(),
+            args.base.display(),
+            args.interval
+        ));
+        if let Err(err) = std::fs::create_dir_all(&args.base) {
+            log(&format!("创建挂载根失败：{err}"));
+            return;
+        }
+        loop {
+            tick(&args);
+            if args.once {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(args.interval));
+        }
+    }
+
+    fn tick(args: &Args) {
+        let mounts = sysinfo::mounts();
+        // 1) 设备没了 / 被外面卸了：把 base 下对应的空目录收掉。
+        for mount in &mounts {
+            if !mount.target.starts_with(&args.base) {
+                continue;
+            }
+            if !Path::new(&mount.source).exists() {
+                unmount(&mount.target);
+            }
+        }
+        // 2) 新出现的块设备：能识别出文件系统才挂，识别不了就跳过（不猜）。
+        for device in candidates() {
+            let target = args.base.join(label(&device));
+            if mounts.iter().any(|mount| mount.target == target) {
+                continue;
+            }
+            let Ok(fstype) = fstyp(&device) else {
+                continue;
+            };
+            if fstype.is_empty() || fstype == "cd9660" && device_is_audio(&device) {
+                continue;
+            }
+            if let Err(err) = std::fs::create_dir_all(&target) {
+                log(&format!("建挂载点 {} 失败：{err}", target.display()));
+                continue;
+            }
+            match run_mount(&device, &fstype, &target) {
+                Ok(()) => log(&format!(
+                    "mounted {device} ({fstype}) -> {}",
+                    target.display()
+                )),
+                Err(err) => {
+                    log(&format!("挂载 {device} 失败：{err}"));
+                    let _ = std::fs::remove_dir(&target);
+                }
+            }
+        }
+    }
+
+    /// 可移动介质候选：`/dev/md*`（内存盘/ISO）、`/dev/cd*`（光驱）、`/dev/da*s*`（U 盘切片）。
+    /// 整盘 `da0`、系统盘 `ada*`/`nvd*` 一律不碰。
+    fn candidates() -> Vec<String> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/dev") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let keep = name.starts_with("md")
+                || name.starts_with("cd")
+                || (name.starts_with("da") && name.contains('s'));
+            if keep {
+                out.push(format!("/dev/{name}"));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn label(device: &str) -> String {
+        device
+            .rsplit('/')
+            .next()
+            .unwrap_or("volume")
+            .chars()
+            .map(|c| if c == '/' { '_' } else { c })
+            .collect()
+    }
+
+    fn fstyp(device: &str) -> Result<String, String> {
+        let out = Command::new("fstyp")
+            .arg(device)
+            .output()
+            .map_err(|err| format!("跑 fstyp 失败：{err}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    fn device_is_audio(_device: &str) -> bool {
+        false
+    }
+
+    /// FreeBSD 的 mount(8) 不认 Linux 的 `-o uid=…,gid=…`：用 `-o noatime` 之类的通用项。
+    fn run_mount(device: &str, fstype: &str, dir: &Path) -> Result<(), String> {
+        let out = Command::new("mount")
+            .arg("-t")
+            .arg(fstype)
+            .arg("-o")
+            .arg("noatime")
+            .arg(device)
+            .arg(dir)
+            .output()
+            .map_err(|err| format!("跑 mount 失败：{err}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    fn unmount(dir: &Path) {
+        let out = Command::new("umount").arg(dir).output();
+        let ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        if !ok {
+            // 设备拔掉后普通 umount 可能卡在失效句柄上，force 兜底。
+            let _ = Command::new("umount").arg("-f").arg(dir).status();
+        }
+        match std::fs::remove_dir(dir) {
+            Ok(()) => log(&format!("unmounted {}", dir.display())),
+            Err(err) => log(&format!("unmounted {}（目录未删：{err}）", dir.display())),
+        }
+    }
+
+    fn log(message: &str) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        println!("[mountd {secs}] {message}");
+    }
+
+    fn parse_args() -> Args {
+        let mut args = Args::default();
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let mut i = 0;
+        while i < argv.len() {
+            match argv[i].as_str() {
+                "--once" => args.once = true,
+                "--interval" => {
+                    i += 1;
+                    if let Some(value) = argv.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                        args.interval = value.max(1);
+                    }
+                }
+                "--base" => {
+                    i += 1;
+                    if let Some(value) = argv.get(i) {
+                        args.base = PathBuf::from(value);
+                    }
+                }
+                "-h" | "--help" => {
+                    println!("aqua-mountd [--once] [--interval 秒] [--base 目录]");
+                    std::process::exit(0);
+                }
+                other => eprintln!("aqua-mountd: 忽略未知参数 {other}"),
+            }
+            i += 1;
+        }
+        args
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -267,13 +491,12 @@ mod linux {
     }
 
     fn read_mounts() -> Vec<String> {
-        let text = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        // 挂载点枚举按平台走：Linux 是 `/proc/mounts`，FreeBSD 是 `getmntinfo(3)`，
+        // 两者都由 aqua-platform 收口，这里只取 target。
         let mut out = BTreeSet::new();
-        for line in text.lines() {
-            let Some(field) = line.split_whitespace().nth(1) else {
-                continue;
-            };
-            out.insert(unescape_mount(field));
+        for mount in aqua_platform::sysinfo::mounts() {
+            let path = mount.target.to_string_lossy().into_owned();
+            out.insert(unescape_mount(&path));
         }
         out.into_iter().collect()
     }

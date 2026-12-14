@@ -15,26 +15,13 @@ pub struct BatteryStatus {
 }
 
 fn read_system_battery() -> Option<BatteryStatus> {
-    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.file_name()?.to_string_lossy();
-        if !name.starts_with("BAT") {
-            let ptype = std::fs::read_to_string(path.join("type")).ok();
-            if !ptype.is_some_and(|t| t.trim() == "Battery") {
-                continue;
-            }
-        }
-        let cap_str = std::fs::read_to_string(path.join("capacity")).ok()?;
-        let percentage = cap_str.trim().parse::<u8>().ok()?.min(100);
-        let status_str = std::fs::read_to_string(path.join("status")).unwrap_or_default();
-        let is_charging = status_str.trim() == "Charging";
-        return Some(BatteryStatus {
-            percentage,
-            is_charging,
-        });
-    }
-    None
+    // Linux 走 `/sys/class/power_supply`，FreeBSD 走 `hw.acpi.battery.*`；
+    // 差异收在 aqua-platform::sysinfo。
+    let battery = aqua_platform::sysinfo::battery()?;
+    Some(BatteryStatus {
+        percentage: battery.percent,
+        is_charging: battery.charging,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

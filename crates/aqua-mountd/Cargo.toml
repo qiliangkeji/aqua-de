@@ -13,3 +13,6 @@ path = "src/main.rs"
 [lib]
 name = "aqua_mountd"
 path = "src/lib.rs"
+
+[dependencies]
+aqua-platform = { path = "../aqua-platform" }

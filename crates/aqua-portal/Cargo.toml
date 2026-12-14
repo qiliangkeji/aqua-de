@@ -25,3 +25,14 @@ libc = "0.2"
 # 前端级探针（examples/portal_probe.rs）要 try_next() 消费信号流。
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 futures = { workspace = true }
+
+# 前端级探针（examples/portal_probe.rs）只在 Linux 上编译：它直接调 zbus 与
+# libc::kill，FreeBSD 上没有对应的 portal 前端可测。默认不构建，打包 Linux
+# 版本时用 `cargo build -p aqua-portal --features portal-probe --example portal_probe`。
+[features]
+default = []
+portal-probe = []
+
+[[example]]
+name = "portal_probe"
+required-features = ["portal-probe"]

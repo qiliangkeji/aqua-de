@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "系统接口抽象层：业务代码不直接读 /proc、/sys，也不直接调系统命令"
+description = "Aqua DE 的平台抽象层：路径 / 能力探测 / 系统信息 / 电源，业务代码只认这里"
 
-# 这一层刻意不带任何第三方依赖：FreeBSD 上要能独立编译通过，
-# 免得再给移植增加一个「依赖装不上」的失败面。
 [dependencies]
 
-[dev-dependencies]
+# sysctl(3)、getmntinfo(3)、getrusage(2)、reboot(2)、ioctl(EVIOCGNAME) 都要 libc。
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+libc = "0.2"

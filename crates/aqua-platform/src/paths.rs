@@ -45,24 +45,11 @@ mod imp {
 #[cfg(target_os = "freebsd")]
 mod imp {
     use std::path::PathBuf;
-    use std::process::Command;
 
     pub fn exe() -> Option<PathBuf> {
-        // FreeBSD 默认不挂 procfs，`/proc/self/exe` 大概率不存在。
-        let out = Command::new("/sbin/sysctl")
-            .arg("-n")
-            .arg("kern.proc.pathname")
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(path))
-        }
+        // FreeBSD 默认不挂 procfs，但 std 在 BSD 上就是用 `sysctl kern.proc.pathname`
+        // 实现的 `current_exe`，所以这里不用起外部进程。
+        std::env::current_exe().ok()
     }
 
     pub fn run_dir() -> PathBuf {

@@ -99,7 +99,11 @@ impl AudioDevice {
     /// 格式：`index<TAB>name<TAB>driver<TAB>sample_spec<TAB>state`。
     pub fn from_pactl_source_line(line: &str) -> Option<Self> {
         let mut columns = line.split('\t');
-        let _index = columns.next()?;
+        let index = columns.next()?.trim();
+        // 表头行 `index<TAB>name<TAB>…` 也会被当成一行：index 列不是数字就跳过。
+        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
         let name = columns.next()?.trim();
         if name.is_empty() {
             return None;

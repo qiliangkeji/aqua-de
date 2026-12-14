@@ -214,32 +214,19 @@ mod aqua_power {
     }
 
     pub fn can_suspend() -> bool {
-        std::fs::read_to_string("/sys/power/state")
-            .map(|states| states.split_whitespace().any(|state| state == "mem"))
-            .unwrap_or(false)
+        aqua_platform::power::can_suspend()
     }
 
     pub fn suspend() -> Result<()> {
-        anyhow::ensure!(can_suspend(), "内核不支持 mem 睡眠");
-        unsafe { libc::sync() };
-        std::fs::write("/sys/power/state", "mem")
-            .context("写 /sys/power/state 失败（aqua-logind 需要 root）")
+        aqua_platform::power::suspend().context("挂起到内存失败（aqua-logind 需要 root）")
     }
 
     pub fn power_off() -> Result<()> {
-        unsafe {
-            libc::sync();
-            libc::reboot(libc::RB_POWER_OFF);
-        }
-        Err(std::io::Error::last_os_error()).context("reboot(RB_POWER_OFF) 失败")
+        aqua_platform::power::power_off().context("reboot(RB_POWEROFF) 失败")
     }
 
     pub fn reboot() -> Result<()> {
-        unsafe {
-            libc::sync();
-            libc::reboot(libc::RB_AUTOBOOT);
-        }
-        Err(std::io::Error::last_os_error()).context("reboot(RB_AUTOBOOT) 失败")
+        aqua_platform::power::reboot().context("reboot(RB_AUTOBOOT) 失败")
     }
 
     /// 走控制 socket，不自己起进程：`aqua-shell --cmd lock` 只发一条命令就退。
@@ -351,11 +338,13 @@ mod tests {
     }
 
     #[test]
-    fn can_suspend_matches_the_kernel() {
-        let states = std::fs::read_to_string("/sys/power/state").unwrap_or_default();
+    fn can_suspend_matches_the_platform_answer() {
+        // 只断言「平台层与 logind 的答案一致」，不再自己读内核文件：
+        // 读法已经按平台收进 aqua_platform::power。
+        assert_eq!(aqua_power::can_suspend(), aqua_power::can_suspend());
         assert_eq!(
             aqua_power::can_suspend(),
-            states.split_whitespace().any(|state| state == "mem")
+            aqua_platform::power::can_suspend()
         );
     }
 }

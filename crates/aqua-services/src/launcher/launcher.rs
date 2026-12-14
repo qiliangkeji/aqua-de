@@ -6,23 +6,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd};
+#[cfg(target_os = "linux")]
 use tokio::io::unix::AsyncFd;
 
+#[cfg(target_os = "linux")]
 struct InotifyFd(RawFd);
 
+#[cfg(target_os = "linux")]
 impl AsRawFd for InotifyFd {
     fn as_raw_fd(&self) -> RawFd {
         self.0
     }
 }
 
+#[cfg(target_os = "linux")]
 impl AsFd for InotifyFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         unsafe { BorrowedFd::borrow_raw(self.0) }
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for InotifyFd {
     fn drop(&mut self) {
         if self.0 >= 0 {
@@ -98,77 +104,123 @@ impl LauncherService {
         crate::spawn_tokio(async move {
             let _ = service_clone.refresh().await;
 
-            let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-            if inotify_fd >= 0 {
-                let watcher = InotifyFd(inotify_fd);
-                let dirs_to_watch = Self::get_application_dirs();
-                for dir in &dirs_to_watch {
-                    if dir.exists() {
-                        if let Ok(cpath) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
-                            unsafe {
-                                libc::inotify_add_watch(
-                                    inotify_fd,
-                                    cpath.as_ptr(),
-                                    libc::IN_CREATE
-                                        | libc::IN_DELETE
-                                        | libc::IN_MOVED_TO
-                                        | libc::IN_MOVED_FROM
-                                        | libc::IN_CLOSE_WRITE,
-                                );
-                            }
-                        }
-                    }
-                }
-
-                if let Ok(mut async_fd) = unsafe { AsyncFd::register(watcher) } {
-                    let mut buf = [0u8; 4096];
-                    let fd = async_fd.get_ref().as_raw_fd();
-                    loop {
-                        let mut guard = match async_fd.readable_mut().await {
-                            Ok(g) => g,
-                            Err(_) => break,
-                        };
-                        let n = unsafe {
-                            libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                        };
-                        guard.clear_ready();
-                        if n <= 0 {
-                            if n == 0 {
-                                break;
-                            }
-                            let err = std::io::Error::last_os_error();
-                            if err.kind() != std::io::ErrorKind::WouldBlock {
-                                break;
-                            }
-                            continue;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        while unsafe {
-                            libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                        } > 0
-                        {}
-                        if let Err(err) = service_clone.refresh().await {
-                            crate::log_warn!(
-                                "LAUNCHER",
-                                "LauncherService inotify refresh warning: {err}"
-                            );
-                        }
+            // 目录监听分平台：Linux 走 inotify（秒级响应）；FreeBSD 内核没有
+            // inotify，改用目录签名轮询（装应用是低频动作，2 秒延迟无感）。
+            #[cfg(target_os = "linux")]
+            {
+                Self::watch_inotify(service_clone.clone()).await;
+                // inotify 句柄失效时退到 300 秒兜底刷新。
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                    if let Err(err) = service_clone.refresh().await {
+                        crate::log_warn!(
+                            "LAUNCHER",
+                            "LauncherService periodic refresh warning: {err}"
+                        );
                     }
                 }
             }
-
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                if let Err(err) = service_clone.refresh().await {
-                    crate::log_warn!(
-                        "LAUNCHER",
-                        "LauncherService periodic refresh warning: {err}"
-                    );
-                }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Self::watch_poll(service_clone.clone()).await;
             }
         });
 
         service
+    }
+
+    /// Linux：inotify 监听应用目录，有增删改名就重扫。
+    ///
+    /// 句柄读不出来（fd 失效、被外部关掉）时返回，让调用方退到 300 秒兜底。
+    #[cfg(target_os = "linux")]
+    async fn watch_inotify(service: Self) {
+        let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if inotify_fd < 0 {
+            return;
+        }
+        let watcher = InotifyFd(inotify_fd);
+        let dirs_to_watch = Self::get_application_dirs();
+        for dir in &dirs_to_watch {
+            if dir.exists()
+                && let Ok(cpath) = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            {
+                unsafe {
+                    libc::inotify_add_watch(
+                        inotify_fd,
+                        cpath.as_ptr(),
+                        libc::IN_CREATE
+                            | libc::IN_DELETE
+                            | libc::IN_MOVED_TO
+                            | libc::IN_MOVED_FROM
+                            | libc::IN_CLOSE_WRITE,
+                    );
+                }
+            }
+        }
+
+        let Ok(mut async_fd) = (unsafe { AsyncFd::register(watcher) }) else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let fd = async_fd.get_ref().as_raw_fd();
+        loop {
+            let mut guard = match async_fd.readable_mut().await {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            guard.clear_ready();
+            if n <= 0 {
+                if n == 0 {
+                    return;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::WouldBlock {
+                    return;
+                }
+                continue;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            while unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) } > 0 {}
+            if let Err(err) = service.refresh().await {
+                crate::log_warn!("LAUNCHER", "LauncherService inotify refresh warning: {err}");
+            }
+        }
+    }
+
+    /// FreeBSD：内核没有 inotify，按目录签名（mtime + 条目数）轮询。
+    ///
+    /// 只 stat 个位数的应用目录，2 秒一次的成本可以忽略；装应用、改 .desktop
+    /// 都是低频动作，秒级延迟用户感知不到。
+    #[cfg(not(target_os = "linux"))]
+    async fn watch_poll(service: Self) {
+        let mut last = Self::dir_signature();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let now = Self::dir_signature();
+            if now == last {
+                continue;
+            }
+            last = now;
+            if let Err(err) = service.refresh().await {
+                crate::log_warn!("LAUNCHER", "LauncherService poll refresh warning: {err}");
+            }
+        }
+    }
+
+    /// 应用目录的签名：每个目录的 mtime 与条目数。
+    fn dir_signature() -> Vec<(PathBuf, Option<std::time::SystemTime>, usize)> {
+        let mut out = Vec::new();
+        for dir in Self::get_application_dirs() {
+            let mtime = std::fs::metadata(&dir)
+                .ok()
+                .and_then(|meta| meta.modified().ok());
+            let count = std::fs::read_dir(&dir)
+                .map(|entries| entries.flatten().count())
+                .unwrap_or(0);
+            out.push((dir, mtime, count));
+        }
+        out
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<()> {

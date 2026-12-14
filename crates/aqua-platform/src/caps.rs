@@ -43,19 +43,29 @@ impl Capabilities {
     }
 }
 
+/// 进程内只探测一次：视图层每帧都会问，不能每帧扫 `PATH`。
+pub fn caps() -> Capabilities {
+    static CAPS: std::sync::OnceLock<Capabilities> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(Capabilities::detect)
+}
+
+/// 只扫 `PATH`，不起子进程：为了回答「有没有这个命令」fork 一次 `sh` 太贵，
+/// 而且 R4 要求业务路径上不出现 `Command::new` 系统工具。
+fn have(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                std::fs::metadata(dir.join(cmd))
+                    .map(|meta| meta.is_file())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(target_os = "freebsd")]
 mod imp {
     use super::Capabilities;
-    use std::process::Command;
-
-    fn have(cmd: &str) -> bool {
-        Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("command -v {cmd} >/dev/null 2>&1"))
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
 
     pub fn detect() -> Capabilities {
         Capabilities {
@@ -70,9 +80,9 @@ mod imp {
             // 无 gpu-screen-recorder → 隐藏。
             screen_record: false,
             // pipewire 的 wpctl 或 base 的 mixer(8) 有一个就够。
-            audio_mixer: have("wpctl") || have("mixer"),
+            audio_mixer: super::have("wpctl") || super::have("mixer"),
             // xwayland-satellite 不在 ports 里就按不支持处理。
-            xwayland: have("xwayland-satellite"),
+            xwayland: super::have("xwayland-satellite"),
         }
     }
 }
@@ -80,26 +90,16 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::Capabilities;
-    use std::process::Command;
-
-    fn have(cmd: &str) -> bool {
-        Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("command -v {cmd} >/dev/null 2>&1"))
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
 
     pub fn detect() -> Capabilities {
         Capabilities {
-            network: have("nmcli"),
-            wifi: have("nmcli"),
-            bluetooth: have("bluetoothctl"),
-            clipboard_history: have("cliphist"),
-            screen_record: have("gpu-screen-recorder"),
-            audio_mixer: have("pactl") || have("wpctl"),
-            xwayland: have("xwayland-satellite"),
+            network: super::have("nmcli"),
+            wifi: super::have("nmcli"),
+            bluetooth: super::have("bluetoothctl"),
+            clipboard_history: super::have("cliphist"),
+            screen_record: super::have("gpu-screen-recorder"),
+            audio_mixer: super::have("pactl") || super::have("wpctl"),
+            xwayland: super::have("xwayland-satellite"),
         }
     }
 }

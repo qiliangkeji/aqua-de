@@ -561,7 +561,7 @@ pub struct PaintOutcome {
 
 // ───────────────────────── Linux：shm 后端 ─────────────────────────
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod shm {
     use std::collections::VecDeque;
     use std::sync::{
