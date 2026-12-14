@@ -20,7 +20,7 @@ vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_
 # 只为 `block_on`：Headless::new 是 async 的，CPU 后端其实立刻返回
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

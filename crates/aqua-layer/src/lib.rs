@@ -22,7 +22,7 @@ pub mod renderer;
 pub mod runtime;
 pub mod spec;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod wayland;
 
 pub use cursor::{CursorImage, CursorShape};

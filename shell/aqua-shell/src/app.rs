@@ -34,10 +34,30 @@ fn log(message: &Message) {
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("E:\\macos\\aqua-de\\message.log")
+        .open(log_file_path())
     {
         let _ = writeln!(file, "{message:?}");
     }
+}
+
+/// `--log` 的落盘位置：`$AQUA_LOG` 优先，否则 `$XDG_STATE_HOME/aqua/message.log`，
+/// 再退回 `$HOME/.local/state/aqua/message.log`。不再写死某个开发机的绝对路径。
+fn log_file_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("AQUA_LOG") {
+        return std::path::PathBuf::from(path);
+    }
+
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".local").join("state"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+
+    let dir = base.join("aqua");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("message.log")
 }
 
 /// 从崩溃日志里挑一行给通知卡片：优先 `panicked at`，否则最后一条非空行。

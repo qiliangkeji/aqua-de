@@ -11,7 +11,9 @@
 //! 每块表面 configure 后的 `buffer_size()` 必须等于 `rect.pixel_size()`；贴边时
 //! 还要确认 Dock / 通知的 margin 没有被合成器吃掉。
 
-#![cfg(target_os = "linux")]
+// 只要是有 wayland + POSIX 的 Unix 就走这条真机路径：Linux 与 FreeBSD 共用。
+// 这条门控是关键 —— 放宽之前 FreeBSD 会掉进 Windows 的单窗口预览壳。
+#![cfg(unix)]
 
 use std::error::Error;
 use std::time::{Duration, Instant};

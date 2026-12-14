@@ -46,7 +46,7 @@ mod launchpad;
 mod ipc;
 mod jobs;
 mod keymap;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod layer_shell;
 mod list_window;
 mod menu;
