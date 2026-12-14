@@ -121,7 +121,7 @@
 | 13 | 挂载根 `/var/run/media` | PASS | `evidence/G7/mountd.txt` |
 | 14 | 休眠 S3 | ENV-BLOCKED（仅 S1 S4 S5） | `evidence/G7/logind.txt` |
 | 15 | 平台层单测 | PASS（13 个） | `evidence/G3/platform-test.log` |
-| 16 | ports `make makesum` / `make stage` | PASS（17 个文件 staged） | `evidence/G8/{makesum.log,stage.log}` |
+| 16 | ports `make makesum` / `make stage` | PASS（18 个文件 staged：9 个 bin + rc.d + portal + desktop + 许可/SBOM） | `evidence/G8/{makesum.log,stage.log}` |
 
 ## 遗留与建议
 

@@ -142,7 +142,7 @@ greetd + tuigreet（或 tty 登录）
 | G5 niri | 补丁已内联且比 `aqua-decor.patch` 新，正/反向 apply 均不成立（以树为准）；release 构建通过，`aqua-niri --version` = `niri 26.04 (1999a0d)`；`niri msg version` ENV-BLOCKED（无会话） | `evidence/G5/{apply.log,build.log,session.txt}` |
 | G6 外壳 | 离屏出图 1512×860（445 色采样），menubar/dock 均非空；`--layer-shell` 报 `NoCompositor`（ENV-BLOCKED）；进程表含 indexd/mountd，日志无 panic | `evidence/G6/{shell.log,shot-*.bmp,procstat.txt}` |
 | G7 服务 | indexd kqueue：建文件 4s 内可查、删后消失，`--status` 含 `sqlite`；mountd：ISO→`/var/run/media/aqua/md0` 自动挂载、拔盘自动卸载并收目录；logind：`acpiconf -s 3` 返回 `Operation not supported`（无 S3，ENV-BLOCKED）；电量 ENV-BLOCKED（虚拟机无 ACPI 电池）；有线 em0 up；蓝牙/录屏/剪贴板历史无 `command -v` 后端 → UI 不渲染 | `evidence/G7/*.txt` |
-| G8 打包 | `make makesum` 成功；`make stage` 成功（9 个 bin + rc.d + portal + desktop，17 个文件）；`accept.sh` = 15 PASS / 0 FAIL / 3 ENV-BLOCKED | `evidence/G8/{makesum.log,stage.log}`、`evidence/accept.txt` |
+| G8 打包 | `make makesum` 成功；`make stage` 成功（9 个 bin + rc.d + portal + desktop，18 个文件）；`accept.sh` = 15 PASS / 0 FAIL / 3 ENV-BLOCKED | `evidence/G8/{makesum.log,stage.log}`、`evidence/accept.txt` |
 
 ### 7.1 本机踩过的环境坑（复现时按此处理）
 
