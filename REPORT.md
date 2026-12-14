@@ -123,6 +123,16 @@
 | 15 | 平台层单测 | PASS（13 个） | `evidence/G3/platform-test.log` |
 | 16 | ports `make makesum` / `make stage` | PASS（18 个文件 staged：9 个 bin + rc.d + portal + desktop + 许可/SBOM） | `evidence/G8/{makesum.log,stage.log}` |
 
+## 复现验收
+
+验收脚本已收进仓库 `tools/accept.sh`（FreeBSD guest 内运行，三态 PASS / FAIL / ENV-BLOCKED，FAIL>0 退出码 1）：
+
+```sh
+EV=/root/evidence R=/home/aqua/aqua-de sh tools/accept.sh
+```
+
+证据目录 `evidence/G0..G8` 与 `evidence/accept.txt` 一并入库；guest 内的原始副本在 `/root/evidence/`。
+
 ## 遗留与建议
 
 - **遗留 #1：字体字宽导致菜单合成用例差异**。`host.rs::composite_matches_the_single_view_render`
